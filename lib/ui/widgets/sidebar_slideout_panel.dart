@@ -620,6 +620,32 @@ class _SidebarSlideoutPanelState extends ConsumerState<SidebarSlideoutPanel> {
             _safeSetSciMusicDevice(SciMusicDevice.soundBlaster);
           },
         ),
+        const SizedBox(height: 6),
+        _buildSciDeviceTile(
+          title: 'MT-32',
+          subtitle: 'Roland MT-32 via Munt — needs ROMs',
+          icon: Icons.piano,
+          isSelected: device == SciMusicDevice.mt32,
+          onTap: () {
+            session.setSciMusicDevice(SciMusicDevice.mt32);
+            _safeSetSciMusicDevice(SciMusicDevice.mt32);
+          },
+        ),
+        if (device == SciMusicDevice.mt32) ...[
+          const SizedBox(height: 8),
+          Text(
+            session.mt32SynthOpen
+                ? 'MT-32: ready'
+                : session.mt32FallbackReason != null
+                    ? session.mt32FallbackReason!
+                    : 'MT-32: will initialize on next sound',
+            style: const TextStyle(
+              fontFamily: 'Courier',
+              fontSize: 10.5,
+              color: AgiTheme.egaMuted,
+            ),
+          ),
+        ],
         if (device == SciMusicDevice.adLibOpl2 ||
             device == SciMusicDevice.soundBlaster) ...[
           const SizedBox(height: 10),
@@ -679,9 +705,10 @@ class _SidebarSlideoutPanelState extends ConsumerState<SidebarSlideoutPanel> {
     required IconData icon,
     required bool isSelected,
     required VoidCallback onTap,
+    bool enabled = true,
   }) {
     return InkWell(
-      onTap: onTap,
+      onTap: enabled ? onTap : null,
       borderRadius: BorderRadius.circular(4),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),

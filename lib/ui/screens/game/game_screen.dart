@@ -134,6 +134,7 @@ class _GameScreenState extends ConsumerState<GameScreen> {
           sci.setSoundMode(initSettings.audio.soundMode);
           sci.setSynthesizerConfig(initSettings.audio.toSynthesizerConfig());
           sci.setSciMusicDevice(initSettings.audio.sciMusicDevice);
+          sci.setMt32RomDirectory(initSettings.audio.mt32RomDirectory);
           sci.setUnditheredPictures(!initSettings.display.sciEnableDithering);
         }
       }
@@ -162,6 +163,10 @@ class _GameScreenState extends ConsumerState<GameScreen> {
           // Live device toggle (next-sound semantics in the kernel).
           if (previous?.audio.sciMusicDevice != next.audio.sciMusicDevice) {
             _sciEngine?.setSciMusicDevice(next.audio.sciMusicDevice);
+          }
+          // Live MT-32 ROM directory (next MT-32 sound start).
+          if (previous?.audio.mt32RomDirectory != next.audio.mt32RomDirectory) {
+            _sciEngine?.setMt32RomDirectory(next.audio.mt32RomDirectory);
           }
         },
       );

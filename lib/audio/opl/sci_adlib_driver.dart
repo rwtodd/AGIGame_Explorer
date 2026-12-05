@@ -24,6 +24,7 @@
 
 import 'dart:math' as math;
 
+import 'package:flutter_agigame/audio/midi/sierra_midi_device.dart';
 import 'package:flutter_agigame/audio/opl/opl2_chip.dart';
 import 'package:flutter_agigame/audio/opl/sci_adlib_patch.dart';
 import 'package:flutter_agigame/sci/engine/sci_midi_track.dart';
@@ -328,7 +329,12 @@ final class _VoiceState {
 /// read-only state getters (mapped channel per voice, per-channel mapped
 /// voice counts, current patch/volume/pan/hold/pitch-wheel, active note
 /// per voice).
-final class SciAdLibDriver {
+///
+/// Implements the frozen [SierraMidiDevice] v1 contract. SysEx payloads
+/// (and aftertouch, system messages, end-of-track) are ignored: they
+/// carry no voice state in SCI0. Debug/inspector surface (voice state,
+/// debug overrides) stays on this concrete class, not in the contract.
+final class SciAdLibDriver implements SierraMidiDevice {
   /// The decoded patch bank.
   final SciAdlibBank bank;
 
@@ -357,7 +363,18 @@ final class SciAdLibDriver {
   int get voiceCap => profile == SciAdlibProfile.sci0Early ? 8 : kOpl2Channels;
 
   /// Current master volume 0..15.
+  @override
   int get masterVolume => _masterVolume;
+
+  /// AdLib capabilities: AdLib channel filter, profile voice cap,
+  /// patch-bank required.
+  @override
+  SierraMidiDeviceCapabilities get capabilities =>
+      SierraMidiDeviceCapabilities(
+        channelFilterDevice: SciMidiDevice.adLib,
+        polyphony: voiceCap,
+        requiresPatchBank: true,
+      );
 
   /// Whether playback is enabled (reference play switch).
   bool get playEnabled => _playEnabled;
@@ -455,6 +472,7 @@ final class SciAdLibDriver {
   /// The sink is reset first so the written sequence is what the consumer
   /// observes. Channel state returns to its pre-initTrack defaults
   /// (patch 0; initTrack sets patch 13).
+  @override
   void open() {
     _resetState();
     sink.reset();
@@ -505,6 +523,7 @@ final class SciAdLibDriver {
   ///   its upper-nibble voice count assigned sequentially unless the
   ///   control flag (bit 3) is set or the count is 0x0F. Channels with
   ///   only the control flag set receive no voices.
+  @override
   void initTrack(SciMidiTrack track) {
     final flags = track.flagsByte;
     final early = track.variant == SciMidiHeaderVariant.early;
@@ -615,6 +634,7 @@ final class SciAdLibDriver {
   /// Entry point for sequencer events. Channel 15 is not special-cased:
   /// cues are filtered by the sequencer, and a note on an unmapped
   /// channel simply finds no voice.
+  @override
   void handleEvent(SciMidiEvent event) {
     switch (event.kind) {
       case SciMidiEventKind.noteOn:
@@ -781,12 +801,14 @@ final class SciAdLibDriver {
   }
 
   /// Sets master volume (clamped to 0..15) and renews all active notes.
+  @override
   void setMasterVolume(int volume) {
     _masterVolume = volume.clamp(0, _maxMasterVolume);
     _renewNotes(-1, true);
   }
 
   /// Keys off every sounding voice.
+  @override
   void allNotesOff() {
     for (var i = 0; i < kOpl2Channels; i++) {
       if (_voices[i].note != -1) _voiceOff(i);

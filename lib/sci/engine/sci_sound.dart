@@ -19,14 +19,15 @@ import 'package:flutter_agigame/sci/engine/sci_midi_track.dart';
 import 'package:flutter_agigame/sci/engine/sci_types.dart';
 
 /// SCI music-output device selected by the user (Stage 6b; Sound
-/// Blaster added in Stage 8).
+/// Blaster added in Stage 8; Sound Blaster is the default since
+/// Stage 10, legacy/AdLib are opt-in).
 ///
 /// The legacy device keeps today's translated PC-speaker/Tandy-ish
 /// playback through [AgiSoundPlayer]; the AdLib device renders the
 /// lossless track through the OPL2 driver instead; Sound Blaster is
 /// OPL2 FM plus digital samples.
 enum SciMusicDevice {
-  /// Historical translated playback (default; see [Sci0SoundParser]).
+  /// Historical translated playback (opt-in; see [Sci0SoundParser]).
   legacyPsg,
 
   /// Sierra AdLib / OPL2 FM playback via the patch-bank driver.
@@ -36,6 +37,12 @@ enum SciMusicDevice {
   /// sample replaces the MIDI/FM rendition of a sample-flagged sound
   /// (ScummVM's rule); non-sample sounds play as FM.
   soundBlaster,
+
+  /// Roland MT-32 via Munt (Stage M2/M3). Until the FFI backend lands
+  /// the kernel treats this selection as unavailable and falls back to
+  /// legacy playback with an honest reason; it never routes through the
+  /// FM path. See `sci_mt32_implementation_plan.md`.
+  mt32,
 }
 
 /// SCI0 `Sound` object `state` values (ScummVM `SoundStatus`).

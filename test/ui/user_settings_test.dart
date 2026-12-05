@@ -58,9 +58,9 @@ void main() {
       expect(restored.audio.masterVolume, 0.90);
     });
 
-    test('sciMusicDevice defaults to legacyPsg, round-trips, and is'
+    test('sciMusicDevice defaults to soundBlaster, round-trips, and is'
         ' tolerant of old/unknown JSON', () {
-      expect(const AgiUserSettings().audio.sciMusicDevice, SciMusicDevice.legacyPsg);
+      expect(const AgiUserSettings().audio.sciMusicDevice, SciMusicDevice.soundBlaster);
 
       const original = AgiAudioSettings(sciMusicDevice: SciMusicDevice.adLibOpl2);
       final json = original.toJson();
@@ -70,18 +70,26 @@ void main() {
         SciMusicDevice.adLibOpl2,
       );
 
-      // Pre-Stage-6b settings file: key missing -> legacy default.
+      // Pre-Stage-6b settings file: key missing -> soundBlaster default.
       final legacyJson = Map<String, dynamic>.from(json)..remove('sciMusicDevice');
       expect(
         AgiAudioSettings.fromJson(legacyJson).sciMusicDevice,
-        SciMusicDevice.legacyPsg,
+        SciMusicDevice.soundBlaster,
       );
 
-      // Unknown value from a newer build -> legacy default.
+      // Unknown value from a newer build -> soundBlaster default.
       final unknownJson = Map<String, dynamic>.from(json)
         ..['sciMusicDevice'] = 'adLibOpl3';
       expect(
         AgiAudioSettings.fromJson(unknownJson).sciMusicDevice,
+        SciMusicDevice.soundBlaster,
+      );
+
+      // Explicit stored legacyPsg still wins (opt-in preserved).
+      const legacy = AgiAudioSettings(sciMusicDevice: SciMusicDevice.legacyPsg);
+      expect(legacy.toJson()['sciMusicDevice'], 'legacyPsg');
+      expect(
+        AgiAudioSettings.fromJson(legacy.toJson()).sciMusicDevice,
         SciMusicDevice.legacyPsg,
       );
 
@@ -91,6 +99,43 @@ void main() {
       expect(
         AgiAudioSettings.fromJson(sb.toJson()).sciMusicDevice,
         SciMusicDevice.soundBlaster,
+      );
+
+      // MT-32 (M1) round-trips by name.
+      const mt32 = AgiAudioSettings(sciMusicDevice: SciMusicDevice.mt32);
+      expect(mt32.toJson()['sciMusicDevice'], 'mt32');
+      expect(
+        AgiAudioSettings.fromJson(mt32.toJson()).sciMusicDevice,
+        SciMusicDevice.mt32,
+      );
+    });
+
+    test('mt32RomDirectory round-trips and tolerates missing keys', () {
+      expect(const AgiAudioSettings().mt32RomDirectory, '');
+
+      const original =
+          AgiAudioSettings(mt32RomDirectory: '/roms/mt32');
+      final json = original.toJson();
+      expect(json['mt32RomDirectory'], '/roms/mt32');
+      expect(
+        AgiAudioSettings.fromJson(json).mt32RomDirectory,
+        '/roms/mt32',
+      );
+
+      // Pre-M1 settings file: key missing -> empty default.
+      final legacyJson = Map<String, dynamic>.from(json)
+        ..remove('mt32RomDirectory');
+      expect(
+        AgiAudioSettings.fromJson(legacyJson).mt32RomDirectory,
+        '',
+      );
+
+      // Malformed (non-String) value -> empty default, never throws.
+      final badJson = Map<String, dynamic>.from(json)
+        ..['mt32RomDirectory'] = 42;
+      expect(
+        AgiAudioSettings.fromJson(badJson).mt32RomDirectory,
+        '',
       );
     });
 

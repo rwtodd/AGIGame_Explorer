@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_agigame/audio/agi_fm_adapter.dart';
@@ -50,6 +51,7 @@ class _AvSettingsDialogState extends ConsumerState<AvSettingsDialog>
   AgiSoundPlayer? _previewPlayer;
   bool _isPlayingPreview = false;
   late TextEditingController _endpointController;
+  late TextEditingController _mt32RomController;
   bool _isTestingServer = false;
   String? _serverTestResult;
   bool _serverTestSuccess = false;
@@ -59,6 +61,9 @@ class _AvSettingsDialogState extends ConsumerState<AvSettingsDialog>
     super.initState();
     _tabController = TabController(length: 3, vsync: this);
     _endpointController = TextEditingController();
+    _mt32RomController = TextEditingController(
+      text: ref.read(settingsProvider).audio.mt32RomDirectory,
+    );
     _previewPlayer = AgiSoundPlayer();
     _previewPlayer!.onFinished = () {
       if (mounted) {
@@ -72,6 +77,7 @@ class _AvSettingsDialogState extends ConsumerState<AvSettingsDialog>
   @override
   void dispose() {
     _endpointController.dispose();
+    _mt32RomController.dispose();
     _previewPlayer?.stop();
     _previewPlayer?.dispose();
     _tabController.dispose();
@@ -632,7 +638,7 @@ class _AvSettingsDialogState extends ConsumerState<AvSettingsDialog>
         _buildSciMusicDeviceOption(
           device: SciMusicDevice.legacyPsg,
           title: 'Legacy PSG (Tandy/PC Speaker)',
-          subtitle: 'Historical translated playback (default)',
+          subtitle: 'Historical translated playback',
           icon: Icons.volume_up,
           isSelected: audio.sciMusicDevice == SciMusicDevice.legacyPsg,
           onTap: () => notifier.setSciMusicDevice(SciMusicDevice.legacyPsg),
@@ -650,11 +656,29 @@ class _AvSettingsDialogState extends ConsumerState<AvSettingsDialog>
         _buildSciMusicDeviceOption(
           device: SciMusicDevice.soundBlaster,
           title: 'Sound Blaster',
-          subtitle: 'OPL2 FM plus digital samples (samples replace MIDI)',
+          subtitle: 'OPL2 FM plus digital samples (default; samples replace MIDI)',
           icon: Icons.speaker,
           isSelected: audio.sciMusicDevice == SciMusicDevice.soundBlaster,
           onTap: () => notifier.setSciMusicDevice(SciMusicDevice.soundBlaster),
         ),
+        const SizedBox(height: 8),
+        _buildSciMusicDeviceOption(
+          device: SciMusicDevice.mt32,
+          title: 'Roland MT-32',
+          subtitle: 'Roland MT-32 via Munt — needs ROMs',
+          icon: Icons.piano,
+          isSelected: audio.sciMusicDevice == SciMusicDevice.mt32,
+          onTap: () => notifier.setSciMusicDevice(SciMusicDevice.mt32),
+        ),
+
+        if (audio.sciMusicDevice == SciMusicDevice.mt32) ...[
+          const SizedBox(height: 18),
+          const Divider(color: AgiTheme.egaBorder),
+          const SizedBox(height: 14),
+          _buildSectionHeader('MT-32 ROM DIRECTORY'),
+          const SizedBox(height: 10),
+          _buildMt32RomField(audio, notifier),
+        ],
 
         const SizedBox(height: 20),
         const Divider(color: AgiTheme.egaBorder),
@@ -688,14 +712,117 @@ class _AvSettingsDialogState extends ConsumerState<AvSettingsDialog>
     required IconData icon,
     required bool isSelected,
     required VoidCallback onTap,
+    bool enabled = true,
   }) {
     return _buildOptionRow(
       title: title,
       subtitle: subtitle,
       icon: icon,
       isSelected: isSelected,
-      onTap: onTap,
+      onTap: enabled ? onTap : null,
     );
+  }
+
+  /// MT-32 ROM directory field (M4): shows the persisted path, with
+  /// Browse (directory picker) and Clear. Persists via
+  /// [SettingsNotifier.setMt32RomDirectory]; the SCI engine picks it up
+  /// through the settings listener in GameScreen (same path as the
+  /// SCI device options above, which are settings-only here).
+  Widget _buildMt32RomField(AgiAudioSettings audio, SettingsNotifier notifier) {
+    if (_mt32RomController.text != audio.mt32RomDirectory) {
+      _mt32RomController.text = audio.mt32RomDirectory;
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: TextField(
+                controller: _mt32RomController,
+                readOnly: true,
+                style: const TextStyle(
+                  fontFamily: 'Courier',
+                  fontSize: 12,
+                  color: AgiTheme.egaWhite,
+                ),
+                decoration: InputDecoration(
+                  hintText: 'Not set — game folder is searched',
+                  hintStyle: const TextStyle(
+                    fontFamily: 'Courier',
+                    fontSize: 12,
+                    color: AgiTheme.egaMuted,
+                  ),
+                  filled: true,
+                  fillColor: const Color(0xFF131D31),
+                  contentPadding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(6),
+                    borderSide: const BorderSide(color: Color(0xFF27354A)),
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(6),
+                    borderSide: const BorderSide(color: AgiTheme.egaCyan),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            OutlinedButton.icon(
+              icon: const Icon(Icons.folder_open, size: 16, color: AgiTheme.egaCyan),
+              label: const Text('Browse',
+                  style: TextStyle(color: AgiTheme.egaCyan, fontSize: 12)),
+              style: OutlinedButton.styleFrom(
+                side: const BorderSide(color: AgiTheme.egaCyan),
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+              ),
+              onPressed: () => _pickMt32RomDirectory(notifier),
+            ),
+            const SizedBox(width: 8),
+            OutlinedButton(
+              onPressed: audio.mt32RomDirectory.isEmpty
+                  ? null
+                  : () => notifier.setMt32RomDirectory(''),
+              style: OutlinedButton.styleFrom(
+                side: const BorderSide(color: Color(0xFF27354A)),
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+              ),
+              child: const Text('Clear',
+                  style: TextStyle(fontSize: 12, color: AgiTheme.egaMuted)),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        const Text(
+          'Expects the CM32L_/MT32_ CONTROL+PCM ROM pair. '
+          'ROMs are user-supplied and never bundled.',
+          style: TextStyle(fontSize: 10, color: AgiTheme.egaMuted),
+        ),
+      ],
+    );
+  }
+
+  /// Opens the directory picker for the MT-32 ROM folder. Errors
+  /// surface as a snackbar, matching the browser export actions.
+  Future<void> _pickMt32RomDirectory(SettingsNotifier notifier) async {
+    try {
+      final selected = await FilePickerPlatform.instance.getDirectoryPath(
+        dialogTitle: 'Select MT-32 ROM directory',
+      );
+      if (selected != null && selected.isNotEmpty) {
+        notifier.setMt32RomDirectory(selected);
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          SnackBar(
+            content: Text('MT-32 ROM picker failed: $e'),
+            backgroundColor: AgiTheme.egaRed,
+          ),
+        );
+      }
+    }
   }
 
   Widget _buildSoundModeOption({
@@ -720,7 +847,7 @@ class _AvSettingsDialogState extends ConsumerState<AvSettingsDialog>
     required String subtitle,
     required IconData icon,
     required bool isSelected,
-    required VoidCallback onTap,
+    required VoidCallback? onTap,
   }) {
     return InkWell(
       onTap: onTap,

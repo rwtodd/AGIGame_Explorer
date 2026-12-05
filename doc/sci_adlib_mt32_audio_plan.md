@@ -1,9 +1,10 @@
 # SCI AdLib / Sound Blaster and future MT-32 audio plan
 
-Status: **stages 0–9, ScummVM-style dual-OPL2 stereo, and measured
-calibration rounds 1–2 landed 2026-11-27. AdLib, Sound Blaster, and
-AGI FM presets remain opt-in with legacy defaults; the next major
-planned work is stage 10 (default decision + MT-32 plan).**
+Status: **stages 0–10 complete (2026-12-05). Sound Blaster is the
+default SCI device for fresh settings; the `SierraMidiDevice`
+contract is frozen in code, and MT-32 work is planned separately in
+[sci_mt32_implementation_plan.md](/Users/rtodd/src/flutter_agigame/doc/sci_mt32_implementation_plan.md)
+(stages M0–M5, Munt via FFI).**
 Date: 2026-11-22.
 
 Progress: post-stage-6 calibration against ScummVM/Nuked reference
@@ -804,6 +805,31 @@ and likely a tuning round.
   MIDI as an alternative.
 - Remove no legacy code until the selected default has survived at least
   one full play session in each of an early and a late SCI0 title.
+
+**Landed 2026-12-05:** corpus soak (11 titles, 1,120 sounds, all
+banks load, zero render errors, one known QFG2 parse exception)
+supported the user's decision: **Sound Blaster is now the default**
+for fresh/missing settings, explicit stored choices always win, and
+the bare kernel/engine programmatic default stays `legacyPsg`
+(GameScreen applies the settings device at session start). Legacy
+code is untouched pending the early+late full-session soak. The
+`SierraMidiDevice` contract is frozen as a real interface in
+`lib/audio/midi/sierra_midi_device.dart` (open/initTrack/handleEvent
+incl. complete SysEx, SCI 0..15 master volume, allNotesOff,
+capabilities), implemented by `SciAdLibDriver` with a conformance
+test driving it through the interface only. MT-32 implementation
+is planned in
+[sci_mt32_implementation_plan.md](/Users/rtodd/src/flutter_agigame/doc/sci_mt32_implementation_plan.md):
+Munt `mt32emu` (LGPL-2.1) dynamically linked via FFI, user-supplied
+ROMs, clean-room LA synthesis assessed and rejected as
+disproportionate (see that plan's licensing section). MT-32
+stages M0–M4 then landed the same day: patch parser/SysEx
+builder, driver over a message sink, Munt FFI (universal
+dylib via `tool/build_mt32emu.sh`, built into gitignored
+`build/`), streaming `SciMt32PcmSource` with kernel routing,
+and UI enablement — PQ2 title verified end-to-end through
+the engine. Remaining: M5 soak + Windows DLL, SCI1 MT-32
+track selection, and listening calibration.
 
 ## Proposed file map
 

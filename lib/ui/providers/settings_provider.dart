@@ -159,6 +159,14 @@ class SettingsNotifier extends Notifier<AgiUserSettings> {
     _saveSettings();
   }
 
+  /// Updates the MT-32 ROM directory path.
+  void setMt32RomDirectory(String path) {
+    state = state.copyWith(
+      audio: state.audio.copyWith(mt32RomDirectory: path),
+    );
+    _saveSettings();
+  }
+
   /// Updates synthesizer DSP parameters.
   void setSynthesizerConfig(SynthesizerConfig config) {
     AgiSoundMode soundMode = state.audio.soundMode;

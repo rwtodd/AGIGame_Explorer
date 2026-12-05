@@ -93,8 +93,14 @@ class AgiAudioSettings {
   final double reverbMix;
   final double masterVolume;
 
-  /// SCI music-output device (legacy PSG by default; AdLib is opt-in).
+  /// SCI music-output device (Sound Blaster by default; legacy/AdLib opt-in,
+  /// Stage 10 default decision).
   final SciMusicDevice sciMusicDevice;
+
+  /// Directory holding user-supplied MT-32 ROMs (MT32_CONTROL.ROM,
+  /// MT32_PCM.ROM). Empty means "not configured"; M2 discovery falls
+  /// back to app-support and the game directory. Persisted additively.
+  final String mt32RomDirectory;
 
   /// AGI FM adapter preset identifier (default 'neutralKeys').
   final String fmPresetId;
@@ -120,7 +126,8 @@ class AgiAudioSettings {
     this.enableReverb = false,
     this.reverbMix = 0.0,
     this.masterVolume = 0.75,
-    this.sciMusicDevice = SciMusicDevice.legacyPsg,
+    this.sciMusicDevice = SciMusicDevice.soundBlaster,
+    this.mt32RomDirectory = '',
     this.fmPresetId = 'neutralKeys',
     this.fmGain = 1.0,
     this.fmNoiseGain = 1.0,
@@ -136,6 +143,7 @@ class AgiAudioSettings {
     double? reverbMix,
     double? masterVolume,
     SciMusicDevice? sciMusicDevice,
+    String? mt32RomDirectory,
     String? fmPresetId,
     double? fmGain,
     double? fmNoiseGain,
@@ -150,6 +158,7 @@ class AgiAudioSettings {
       reverbMix: reverbMix ?? this.reverbMix,
       masterVolume: masterVolume ?? this.masterVolume,
       sciMusicDevice: sciMusicDevice ?? this.sciMusicDevice,
+      mt32RomDirectory: mt32RomDirectory ?? this.mt32RomDirectory,
       fmPresetId: fmPresetId ?? this.fmPresetId,
       fmGain: fmGain ?? this.fmGain,
       fmNoiseGain: fmNoiseGain ?? this.fmNoiseGain,
@@ -196,6 +205,7 @@ class AgiAudioSettings {
         'reverbMix': reverbMix,
         'masterVolume': masterVolume,
         'sciMusicDevice': sciMusicDevice.name,
+        'mt32RomDirectory': mt32RomDirectory,
         'fmPresetId': fmPresetId,
         'fmGain': fmGain,
         'fmNoiseGain': fmNoiseGain,
@@ -225,14 +235,14 @@ class AgiAudioSettings {
       );
     }
 
-    // Tolerant of pre-Stage-6b settings files (missing key) and of
-    // unknown values from a newer build: both fall back to legacy.
-    SciMusicDevice sciMusicDevice = SciMusicDevice.legacyPsg;
+    // Stage 10: missing key or unknown value falls back to Sound Blaster
+    // (the default device); explicit stored values always win.
+    SciMusicDevice sciMusicDevice = SciMusicDevice.soundBlaster;
     final deviceStr = json['sciMusicDevice'] as String?;
     if (deviceStr != null) {
       sciMusicDevice = SciMusicDevice.values.firstWhere(
         (d) => d.name == deviceStr,
-        orElse: () => SciMusicDevice.legacyPsg,
+        orElse: () => SciMusicDevice.soundBlaster,
       );
     }
 
@@ -267,6 +277,12 @@ class AgiAudioSettings {
       reverbMix: (json['reverbMix'] as num?)?.toDouble() ?? 0.0,
       masterVolume: (json['masterVolume'] as num?)?.toDouble() ?? 0.75,
       sciMusicDevice: sciMusicDevice,
+      // MT-32 ROM directory (M1 additive key): missing/null key means
+      // "not configured" (empty default); non-String values fall back
+      // to the default rather than throwing.
+      mt32RomDirectory: json['mt32RomDirectory'] is String
+          ? (json['mt32RomDirectory'] as String)
+          : '',
       fmPresetId: json['fmPresetId'] as String? ?? 'neutralKeys',
       fmGain: (json['fmGain'] as num?)?.toDouble() ?? 1.0,
       fmNoiseGain: (json['fmNoiseGain'] as num?)?.toDouble() ?? 1.0,

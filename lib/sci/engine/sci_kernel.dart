@@ -1,8 +1,13 @@
 import 'dart:collection';
+import 'dart:io';
 import 'dart:math';
 import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter_agigame/audio/agi_sound_player.dart';
+import 'package:flutter_agigame/audio/midi/mt32_roms.dart';
+import 'package:flutter_agigame/audio/midi/mt32emu_ffi.dart';
+import 'package:flutter_agigame/audio/midi/sci_mt32_patch.dart';
+import 'package:flutter_agigame/audio/midi/sci_mt32_pcm_source.dart';
 import 'package:flutter_agigame/audio/opl/sci_adlib_driver.dart';
 import 'package:flutter_agigame/audio/opl/sci_adlib_patch.dart';
 import 'package:flutter_agigame/audio/opl/sci_adlib_pcm_source.dart';
@@ -176,8 +181,9 @@ class SciKernel {
 
   // --- SCI music device (Stage 6b) ---
   //
-  // Legacy PSG is the default (bit-for-bit today's behavior). AdLib is
-  // opt-in via [sciMusicDevice]. Device switching is next-sound only:
+  // Bare default stays legacyPsg (safe for tests/embedding); GameScreen
+  // applies the user-settings device (soundBlaster by default) at startup
+  // via SciGameEngine.setSciMusicDevice. Device switching is next-sound only:
   // assigning this field never swaps a playing source, it takes effect
   // on the next slot-audio start (see [_startSlotAudio]).
   SciMusicDevice sciMusicDevice = SciMusicDevice.legacyPsg;
@@ -215,6 +221,59 @@ class SciKernel {
   /// start; otherwise sticky for the debug UI.
   String? _adLibFallbackReason;
   String? get adLibFallbackReason => _adLibFallbackReason;
+
+  /// Reason MT-32 selection fell back to legacy, or null when never
+  /// attempted / not selected. Never overwritten by AdLib-path
+  /// activity; shown by the inspector when the selected device is
+  /// [SciMusicDevice.mt32].
+  String? _mt32FallbackReason;
+  String? get mt32FallbackReason => _mt32FallbackReason;
+
+  /// User-supplied MT-32 ROM directory (settings value; empty =
+  /// not configured). Applied by [SciGameEngine.setMt32RomDirectory],
+  /// mirroring [sciMusicDevice]. Changing it invalidates the cached
+  /// ROM discovery so the next synth attempt re-scans.
+  String _mt32RomDirectory = '';
+  String get mt32RomDirectory => _mt32RomDirectory;
+  set mt32RomDirectory(String dir) {
+    if (_mt32RomDirectory == dir) return;
+    _mt32RomDirectory = dir;
+    _mt32Roms = null;
+    _mt32RomsReason = null;
+  }
+
+  /// The currently playing MT-32 PCM source, or null when another
+  /// device is active. Exposed for tests and the debug UI. Only one
+  /// of this, [_activeAdLibSource], and [_activeSampleSource] is
+  /// non-null at a time.
+  SciMt32PcmSource? _activeMt32Source;
+  SciMt32PcmSource? get activeMt32Source => _activeMt32Source;
+
+  /// Whether the shared Munt synth session is open. True from the
+  /// first successful [_ensureMt32Synth] until [disposeMt32].
+  bool get mt32SynthOpen => _mt32Synth != null;
+
+  /// Cached MT-32 patch load, keyed by [volumeManager] identity like
+  /// the bank cache. Holds the last result; a null patch with a
+  /// non-null reason means the load failed and will not retry on the
+  /// same volume.
+  ({SciMt32Patch? patch, String? reason})? _mt32PatchCache;
+  SciVolumeManager? _mt32PatchCacheFor;
+
+  /// The loaded MT-32 patch, or null when no patch has been loaded
+  /// (or the last load failed). For the inspector; see
+  /// [_ensureMt32Patch].
+  SciMt32Patch? get mt32LoadedPatch => _mt32PatchCache?.patch;
+
+  /// Last ROM-discovery result (null when no valid pair was found;
+  /// [_mt32RomsReason] then holds the cause).
+  Mt32RomSet? _mt32Roms;
+  String? _mt32RomsReason;
+
+  /// The Munt synth session. Owned by the kernel; created at most once
+  /// per kernel and reused across games (patch-independent), disposed
+  /// via [disposeMt32].
+  Mt32EmuSynth? _mt32Synth;
 
   /// True while player-level volume carries the user's own gain while an
   /// AdLib source is active (see [_startSlotAudio] volume resolution).
@@ -258,14 +317,175 @@ class SciKernel {
     return result;
   }
 
-  /// Disposes and clears the active AdLib and sample sources (volume
-  /// handling: see [_restoreLegacyPlayerVolume]).
+  /// Disposes and clears the active AdLib, sample, and MT-32 sources
+  /// (volume handling: see [_restoreLegacyPlayerVolume]). The MT-32
+  /// source's dispose only sends all-notes-off; the shared synth is
+  /// NOT disposed here (see [disposeMt32]).
   void _clearActiveAdLibSource() {
     _activeAdLibSource?.dispose();
     _activeAdLibSource = null;
     _activeSampleSource?.dispose();
     _activeSampleSource = null;
+    _activeMt32Source?.dispose();
+    _activeMt32Source = null;
     _restoreLegacyPlayerVolume();
+  }
+
+  /// Loads (once per [volumeManager]) the MT-32 patch.
+  ///
+  /// Sources, in order: patch resource 1 (classified structurally;
+  /// GM and unknown shapes fail with their own reasons), else a
+  /// loose MT32.DRV in the game directory (case-insensitive scan,
+  /// parsed by size), else the "no patch" reason. Parse
+  /// [FormatException]s become reasons, never propagate.
+  ///
+  /// The KQ4/LSL2 LCD swap heuristic: when the game-directory
+  /// basename contains 'kings-quest-4' or 'lsl-2', or the volume is
+  /// early SCI0, the first two LCD texts are read swapped. This is
+  /// cosmetic only and mirrors the reference behavior.
+  SciMt32Patch? _ensureMt32Patch() {
+    final vol = volumeManager;
+    if (vol == null) {
+      _mt32FallbackReason = 'No SCI volume manager attached to the kernel';
+      return null;
+    }
+    final cached = _mt32PatchCache;
+    if (cached != null && identical(_mt32PatchCacheFor, vol)) {
+      if (cached.patch == null && cached.reason != null) {
+        _mt32FallbackReason = cached.reason;
+      } else if (cached.patch != null) {
+        _mt32FallbackReason = null;
+      }
+      return cached.patch;
+    }
+    final record = _loadMt32Patch(vol);
+    _mt32PatchCache = record;
+    _mt32PatchCacheFor = vol;
+    _mt32FallbackReason = record.patch != null ? null : record.reason;
+    return record.patch;
+  }
+
+  ({SciMt32Patch? patch, String? reason}) _loadMt32Patch(SciVolumeManager vol) {
+    final entry = vol.resourceMap.find(SciResourceType.patch, 1);
+    if (entry != null) {
+      final Uint8List bytes;
+      try {
+        bytes = vol.getResource(SciResourceType.patch, 1);
+      } catch (e) {
+        return (patch: null, reason: 'patch.001 could not be read: $e');
+      }
+      final kind = SciMt32Patch.classify(bytes);
+      if (kind == SciMt32PatchKind.gm) {
+        return (
+          patch: null,
+          reason: 'patch.001 is an MT-32-to-GM patch (unsupported)'
+        );
+      }
+      if (kind == SciMt32PatchKind.unknown) {
+        return (
+          patch: null,
+          reason: 'patch.001 has unrecognized MT-32 format'
+        );
+      }
+      final base = vol.gameDirectory.split('/').last.toLowerCase();
+      final swapped = base.contains('kings-quest-4') ||
+          base.contains('lsl-2') ||
+          vol.isEarlySci0;
+      try {
+        return (
+          patch: SciMt32Patch.parse(bytes, lcdTextsSwapped: swapped),
+          reason: null
+        );
+      } on FormatException catch (e) {
+        return (patch: null, reason: 'patch.001 could not be parsed: ${e.message}');
+      }
+    }
+    // No patch.001 resource: try a loose MT32.DRV in the game
+    // directory (case-insensitive scan).
+    final drv = _findMt32Drv(vol.gameDirectory);
+    if (drv != null) {
+      try {
+        final bytes = drv.readAsBytesSync();
+        return (patch: SciMt32Patch.parseDriverData(bytes), reason: null);
+      } on FormatException catch (e) {
+        return (patch: null, reason: 'MT32.DRV could not be parsed: ${e.message}');
+      } catch (e) {
+        return (patch: null, reason: 'MT32.DRV could not be read: $e');
+      }
+    }
+    return (
+      patch: null,
+      reason: 'No MT-32 patch (patch.001 / MT32.DRV) in game data'
+    );
+  }
+
+  /// Loose MT32.DRV lookup: case-insensitive scan of [gameDirectory].
+  File? _findMt32Drv(String gameDirectory) {
+    if (gameDirectory.isEmpty) return null;
+    final dir = Directory(gameDirectory);
+    if (!dir.existsSync()) return null;
+    try {
+      for (final entity in dir.listSync()) {
+        if (entity is! File) continue;
+        if (entity.path.split('/').last.toLowerCase() == 'mt32.drv') {
+          return entity;
+        }
+      }
+    } catch (_) {
+      return null;
+    }
+    return null;
+  }
+
+  /// Returns the shared Munt synth, opening it on first use.
+  ///
+  /// Any failure (library, ROMs, open) stores its reason in
+  /// [mt32FallbackReason] and returns null. Created at most once per
+  /// kernel; reused across games (patch-independent). ROM discovery
+  /// is cached from the first attempt.
+  Mt32EmuSynth? _ensureMt32Synth() {
+    final existing = _mt32Synth;
+    if (existing != null) return existing;
+    Mt32RomSet? roms = _mt32Roms;
+    if (roms == null && _mt32RomsReason == null) {
+      roms = findMt32Roms(
+        configuredDir: mt32RomDirectory,
+        gameDirectory: volumeManager?.gameDirectory,
+      );
+      _mt32Roms = roms;
+      if (roms == null) {
+        _mt32RomsReason =
+            'MT-32 ROMs not found — set the ROM directory in AV settings';
+      }
+    }
+    if (roms == null) {
+      _mt32FallbackReason = _mt32RomsReason;
+      return null;
+    }
+    try {
+      final bindings = Mt32EmuLibrary.load();
+      final synth = Mt32EmuSynth.open(
+        bindings: bindings,
+        controlRomPath: roms.controlPath,
+        pcmRomPath: roms.pcmPath,
+      );
+      _mt32Synth = synth;
+      _mt32FallbackReason = null;
+      return synth;
+    } catch (e) {
+      _mt32FallbackReason = e.toString();
+      return null;
+    }
+  }
+
+  /// Disposes the shared Munt synth session and clears the ROM
+  /// discovery state. Called from kernel teardown. Idempotent; safe
+  /// when no synth was ever opened.
+  void disposeMt32() {
+    _mt32Synth?.dispose();
+    _mt32Synth = null;
+    _mt32Roms = null;
+    _mt32RomsReason = null;
   }
 
   /// Restores player-level volume to the legacy invariant (SCI master
@@ -324,6 +544,11 @@ class SciKernel {
   }
 
   /// Resets active picture, sprites, events, ports, and sound slots.
+  ///
+  /// Clears the active sources but keeps the MT-32 synth session and
+  /// the per-volume patch/ROM caches (same lifetime as the AdLib
+  /// bank cache); the synth is patch-independent so it is reused
+  /// across sounds and games.
   void reset() {
     currentPic = null;
     currentSprites.clear();
@@ -552,6 +777,7 @@ class SciKernel {
 
   void dispose() {
     _clearActiveAdLibSource();
+    disposeMt32();
     pruneCelCache(clearAll: true);
     _viewCache.clear();
   }
@@ -2693,6 +2919,7 @@ class SciKernel {
           _masterVolume = rest[0].toSint16().clamp(0, 15);
           final adLib = _activeAdLibSource;
           final sample = _activeSampleSource;
+          final mt32 = _activeMt32Source;
           if (adLib != null) {
             // SCI master volume is applied inside the AdLib driver;
             // the player-level volume carries the user's own gain.
@@ -2702,6 +2929,11 @@ class SciKernel {
             // is applied inside the sample source, and the
             // player-level volume keeps carrying the user's own gain.
             sample.setMasterVolume(_masterVolume);
+          } else if (mt32 != null) {
+            // Same redirect invariant: the SCI master volume moves
+            // into the MT-32 source; the player-level volume keeps
+            // carrying the user's own gain.
+            mt32.setMasterVolume(_masterVolume);
           } else {
             soundPlayer?.setVolume(_masterVolume / 15.0);
           }
@@ -2894,6 +3126,46 @@ class SciKernel {
       _adLibFallbackReason = load.reason ?? 'AdLib bank unavailable';
     } else if (_fmDevice && !_soundMuted && track == null) {
       _adLibFallbackReason = 'Parsed sound has no lossless track for AdLib playback';
+    }
+    // MT-32 branch (M3): SCI0 tracks render through the shared Munt
+    // session. Branch order (preserved): the Stage-8 sample branch
+    // above runs FIRST and its condition already excludes mt32 for
+    // mixed sounds, so a sample-only sound under mt32 still plays its
+    // sample here. The device never routes through _fmDevice (so
+    // polyphony reports like legacy), and any null patch/synth falls
+    // through to legacy with the reason already stored by the
+    // ensure* calls.
+    if (sciMusicDevice == SciMusicDevice.mt32 && !_soundMuted) {
+      if (track == null) {
+        _mt32FallbackReason =
+            'Parsed sound has no lossless track for MT-32 playback';
+      } else if (track.soundFormat != SciMidiSoundFormat.sci0) {
+        _mt32FallbackReason = 'SCI1 MT-32 tracks not yet supported';
+      } else {
+        final patch = _ensureMt32Patch();
+        final synth = patch == null ? null : _ensureMt32Synth();
+        if (patch != null && synth != null) {
+          // Dispose any previous source first (loop replay recreates
+          // it). The shared synth survives (patch-independent).
+          _clearActiveAdLibSource();
+          _mt32FallbackReason = null;
+          final source = SciMt32PcmSource(
+            track,
+            patch: patch,
+            synth: synth,
+            outputSampleRate: synthesizerConfig.sampleRate,
+            masterVolume: _masterVolume,
+          );
+          _activeMt32Source = source;
+          // Redirect player-level volume to the user's gain; the SCI
+          // master component is already inside [source] (same
+          // _adLibAppliedUserVolume invariant as the AdLib branch).
+          player.setVolume(synthesizerConfig.masterVolume);
+          _adLibAppliedUserVolume = true;
+          player.playPcmSource(source, totalTicks: parsed.totalTicks);
+          return;
+        }
+      }
     }
     // Legacy path (also the FM fallback and the muted path).
     _clearActiveAdLibSource();

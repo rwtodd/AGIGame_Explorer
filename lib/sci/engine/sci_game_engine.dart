@@ -64,6 +64,22 @@ class SciGameEngine extends ChangeNotifier implements SierraGameSession {
     notifyListeners();
   }
 
+  /// Forwards the user-supplied MT-32 ROM directory to the kernel
+  /// and notifies listeners. Takes effect on the next MT-32 sound
+  /// start (synth opens lazily).
+  void setMt32RomDirectory(String dir) {
+    kernel.mt32RomDirectory = dir;
+    notifyListeners();
+  }
+
+  /// Whether the shared Munt synth session is open (M4 sidebar
+  /// status). Forwards to the kernel; never opens the synth.
+  bool get mt32SynthOpen => kernel.mt32SynthOpen;
+
+  /// Last MT-32 fallback reason (M4 sidebar status). Forwards to the
+  /// kernel; null means no fallback has been recorded.
+  String? get mt32FallbackReason => kernel.mt32FallbackReason;
+
   /// Session debug overrides for the AdLib driver (Stage 7 inspector).
   /// Forwards to the kernel and notifies listeners.
   SciAdLibDebugOverrides get sciAdLibDebugOverrides =>

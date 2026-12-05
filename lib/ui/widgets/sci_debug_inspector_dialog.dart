@@ -94,6 +94,14 @@ final class _AudioVoiceSummary {
 /// only; the Audio tab renders from this copy while paused.
 final class _AudioSnapshot {
   final SciMusicDevice device;
+  final String? mt32FallbackReason;
+  final String? mt32PatchVariant;
+  final String? mt32BeforeText;
+  final String? mt32AfterText;
+  final String? mt32GoodbyeText;
+  final int? mt32TimbreCount;
+  final int? mt32ReverbIndex;
+  final bool? mt32HasReverb;
   final int tick;
   final List<_AudioSlotSummary> slots;
   final SciAdlibLoadResult bank;
@@ -112,6 +120,14 @@ final class _AudioSnapshot {
 
   const _AudioSnapshot({
     required this.device,
+    this.mt32FallbackReason,
+    this.mt32PatchVariant,
+    this.mt32BeforeText,
+    this.mt32AfterText,
+    this.mt32GoodbyeText,
+    this.mt32TimbreCount,
+    this.mt32ReverbIndex,
+    this.mt32HasReverb,
     required this.tick,
     required this.slots,
     required this.bank,
@@ -171,8 +187,17 @@ class _SciDebugInspectorDialogState extends State<SciDebugInspectorDialog>
     final source = kernel.activeAdLibSource;
     final driver = source?.debugDriver;
     final track = source?.track;
+    final mt32Patch = kernel.mt32LoadedPatch;
     return _AudioSnapshot(
       device: engine.sciMusicDevice,
+      mt32FallbackReason: kernel.mt32FallbackReason,
+      mt32PatchVariant: mt32Patch?.variant.name,
+      mt32BeforeText: mt32Patch?.beforeText,
+      mt32AfterText: mt32Patch?.afterText,
+      mt32GoodbyeText: mt32Patch?.goodbyeText,
+      mt32TimbreCount: mt32Patch?.timbreCount,
+      mt32ReverbIndex: mt32Patch?.defaultReverbIndex,
+      mt32HasReverb: mt32Patch?.hasReverb,
       tick: kernel.currentSciTicks,
       slots: <_AudioSlotSummary>[
         for (final slot in kernel.soundSlots.values)
@@ -931,9 +956,12 @@ class _SciDebugInspectorDialogState extends State<SciDebugInspectorDialog>
         ),
       );
     }
-    final bankText = snap.bank.bank == null
-        ? 'no bank: ${snap.bank.reason ?? 'unavailable'}'
-        : '${snap.bank.bank!.debugSummary()} (${snap.bank.provenance.name})';
+    final bankText = snap.device == SciMusicDevice.mt32
+        ? 'MT-32 via Munt'
+            '${snap.mt32FallbackReason != null ? ' (fallback: ${snap.mt32FallbackReason})' : ''}'
+        : snap.bank.bank == null
+            ? 'no bank: ${snap.bank.reason ?? 'unavailable'}'
+            : '${snap.bank.bank!.debugSummary()} (${snap.bank.provenance.name})';
     final fallback = widget.engine.kernel.adLibFallbackReason;
     final sourceText = !snap.hasActiveSource
         ? 'no active source${fallback != null ? ' (fallback: $fallback)' : ''}'
@@ -991,6 +1019,27 @@ class _SciDebugInspectorDialogState extends State<SciDebugInspectorDialog>
             ],
           ),
         ),
+        if (snap.device == SciMusicDevice.mt32 && snap.mt32PatchVariant != null) ...[
+          const SizedBox(height: 8),
+          _audioBox(
+            'MT-32 PATCH (${snap.mt32PatchVariant})',
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('LCD before  ${snap.mt32BeforeText ?? ''}',
+                    style: const TextStyle(color: AgiTheme.egaWhite, fontFamily: 'Courier', fontSize: 11)),
+                Text('LCD after   ${snap.mt32AfterText ?? ''}',
+                    style: const TextStyle(color: AgiTheme.egaWhite, fontFamily: 'Courier', fontSize: 11)),
+                Text('LCD bye     ${snap.mt32GoodbyeText ?? ''}',
+                    style: const TextStyle(color: AgiTheme.egaWhite, fontFamily: 'Courier', fontSize: 11)),
+                Text('timbres=${snap.mt32TimbreCount ?? '?'} '
+                    'reverbIdx=${snap.mt32ReverbIndex ?? '?'} '
+                    'hasReverb=${snap.mt32HasReverb ?? '?'}',
+                    style: const TextStyle(color: AgiTheme.egaWhite, fontFamily: 'Courier', fontSize: 11)),
+              ],
+            ),
+          ),
+        ],
         const SizedBox(height: 8),
         _audioBox(
           'SOUND SLOTS (${snap.slots.length})',
