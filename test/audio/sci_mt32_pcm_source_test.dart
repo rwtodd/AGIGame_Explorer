@@ -156,6 +156,46 @@ SciMidiTrack makeTrack() {
   );
 }
 
+/// PQ2-sound-1-shaped rhythm-only track: channel 9 raw [128, 0]
+/// (rhythm-enable in the voices byte, play mask 0), notes only on
+/// channel 9. Regression fixture for the missing-percussion bug:
+/// without wantsRhythm selection + voices-byte assignment this
+/// rendered pure silence.
+SciMidiTrack makeRhythmOnlyTrack() {
+  final channels = <SciMidiChannelInit>[];
+  for (var i = 0; i < 16; i++) {
+    channels.add(SciMidiChannelInit(
+      channel: i,
+      rawBytes: i == 9 ? [128, 0] : [0, 0],
+      requestedVoices: 0,
+      playMask: 0,
+    ));
+  }
+  return SciMidiTrack(
+    variant: SciMidiHeaderVariant.late,
+    headerSize: 33,
+    flagsByte: 0,
+    soundFormat: SciMidiSoundFormat.sci0,
+    hasDigitalSample: false,
+    sampleFlagSetButNoData: false,
+    sample: null,
+    channels: channels,
+    events: [
+      _ev(0, SciMidiEventKind.controlChange, 9, 0xB9, 7, 127),
+      for (var t = 30; t < 120; t += 15) ...[
+        _ev(t, SciMidiEventKind.noteOn, 9, 0x99, 36, 110),
+        _ev(t + 7, SciMidiEventKind.noteOn, 9, 0x99, 42, 90),
+      ],
+    ],
+    cues: const [],
+    loopTick: null,
+    totalTicks: _kTotalTicks,
+    hasEndOfTrack: false,
+    isTruncated: false,
+    truncatedTail: Uint8List(0),
+  );
+}
+
 int _peak(Int16List samples) {
   var peak = 0;
   for (final s in samples) {
@@ -248,6 +288,20 @@ void main() {
       expect(out.every((s) => s >= -32768 && s <= 32767), isTrue);
       expect(source.isFinished, isTrue);
       expect(source.renderInto(Int16List(16), 8), 0);
+    });
+
+    test('rhythm-only channel 9 (PQ2 shape) renders percussion', () {
+      if (_skipIfNoLibrary()) return;
+      if (_skipIfNoRoms()) return;
+      final synth = _openSynth();
+      addTearDown(synth.dispose);
+      final source = SciMt32PcmSource(makeRhythmOnlyTrack(),
+          patch: makePatch(), synth: synth);
+      final out = _render(source, source.totalFrames!, 8192);
+      final peak = _peak(out);
+      // ignore: avoid_print
+      print('rhythm-only render peak=$peak rms=${_rms(out).toStringAsFixed(1)}');
+      expect(peak, greaterThan(200));
     });
 
     test('block-split determinism vs one-shot render', () {

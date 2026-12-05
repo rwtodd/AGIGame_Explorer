@@ -123,7 +123,12 @@ class SciMt32PcmSource extends PcmSource {
     if (_nativeRate <= 0) {
       throw ArgumentError('synth nativeSampleRate must be > 0: $_nativeRate');
     }
-    _mask = track.channelMaskFor(SciMidiDevice.mt32);
+    // MT-32 owns the rhythm part: channel 9 must be selected even
+    // though its play-mask byte is typically 0 (the rhythm enable
+    // lives in the voices byte — PQ2 sound 1 ch9 raw [128, 0] with
+    // 1533 percussion notes). Without wantsRhythm the whole
+    // percussion track is silently filtered out.
+    _mask = track.channelMaskFor(SciMidiDevice.mt32, wantsRhythm: true);
     _endTick = track.totalTicks;
     _filtered = <_FilteredEvent>[];
     for (final e in track.events) {

@@ -68,6 +68,7 @@ SciMidiTrack makeTrack({
   int flagsByte = 0,
   SciMidiSoundFormat soundFormat = SciMidiSoundFormat.sci0,
   Map<int, int> lateMasks = const {},
+  Map<int, int> lateVoices = const {},
   Map<int, int> earlyRaw = const {},
 }) {
   final channels = <SciMidiChannelInit>[];
@@ -76,7 +77,7 @@ SciMidiTrack makeTrack({
       final mask = lateMasks[i] ?? 0;
       channels.add(SciMidiChannelInit(
         channel: i,
-        rawBytes: [0, mask],
+        rawBytes: [lateVoices[i] ?? 0, mask],
         requestedVoices: 0,
         playMask: mask,
       ));
@@ -178,8 +179,13 @@ void main() {
       sink.clear();
 
       // Channels 1,4 play (MT-32 bit 0x01); ch 3 has only other bits.
-      // Channel 9 carries the rhythm bit 0x80.
-      final track = makeTrack(lateMasks: {1: 0x01, 3: 0x04, 4: 0x81, 9: 0x80});
+      // Channel 9 is the PQ2 shape: mask byte 0, rhythm-enable 0x80 in
+      // the VOICES byte (regression: testing playMask here silently
+      // unassigned the rhythm part).
+      final track = makeTrack(
+        lateMasks: {1: 0x01, 3: 0x04, 4: 0x81, 9: 0x00},
+        lateVoices: {9: 0x80},
+      );
       d.initTrack(track);
 
       expect(partAssignmentOf(sink), [

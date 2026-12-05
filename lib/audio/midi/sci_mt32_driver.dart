@@ -211,7 +211,11 @@ final class SciMt32Driver implements SierraMidiDevice {
   /// Late-variant assignment: melodic channels 1..8 take their own part
   /// when the MT-32 play bit (0x01) is set, else unassigned (0x10);
   /// byte 8 takes the rhythm part (9) when channel 9 carries the
-  /// rhythm bit (0x80), else unassigned.
+  /// rhythm-enable bit, else unassigned. The rhythm-enable bit is
+  /// 0x80 of channel 9's VOICES byte (`rawBytes[0]`, header offset
+  /// 19 — the reference reads it right after the channels 1..8 mask
+  /// bytes), NOT of its play-mask byte, which is typically 0 on the
+  /// rhythm channel (PQ2 sound 1: ch9 raw [128, 0]).
   Uint8List _partAssignmentLate(SciMidiTrack track) {
     final byChannel = _channelsByNumber(track);
     final msg = Uint8List(9);
@@ -221,7 +225,9 @@ final class SciMt32Driver implements SierraMidiDevice {
           (init != null && (init.playMask & 0x01) != 0) ? ch : kSciMt32PartUnassigned;
     }
     final ch9 = byChannel[9];
-    msg[8] = (ch9 != null && (ch9.playMask & 0x80) != 0)
+    msg[8] = (ch9 != null &&
+            ch9.rawBytes.isNotEmpty &&
+            (ch9.rawBytes[0] & 0x80) != 0)
         ? 9
         : kSciMt32PartUnassigned;
     return msg;
