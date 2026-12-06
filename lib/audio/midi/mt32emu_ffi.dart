@@ -101,6 +101,19 @@ typedef _SelectRendererTypeNative = Void Function(
 typedef _SelectRendererTypeDart = void Function(
     Pointer<Void> context, int rendererType);
 
+/// `mt32emu_set_midi_event_queue_size(context, queue_size)` returns
+/// the actual queue size (rounded up/down to a power of two).
+typedef _SetMidiEventQueueSizeNative = Uint32 Function(
+    Pointer<Void> context, Uint32 queueSize);
+typedef _SetMidiEventQueueSizeDart = int Function(
+    Pointer<Void> context, int queueSize);
+
+/// `mt32emu_play_sysex_now(context, sysex, len)` returns void.
+typedef _PlaySysexNowNative = Void Function(
+    Pointer<Void> context, Pointer<Uint8> sysex, Uint32 len);
+typedef _PlaySysexNowDart = void Function(
+    Pointer<Void> context, Pointer<Uint8> sysex, int len);
+
 // ---------------------------------------------------------------------------
 // mt32emu return codes (upstream c_types.h). Non-negative = success.
 // ---------------------------------------------------------------------------
@@ -192,6 +205,8 @@ class Mt32EmuBindings {
   late final _SetSamplerateConversionQualityDart
       _setSamplerateConversionQuality;
   late final _SelectRendererTypeDart _selectRendererType;
+  late final _SetMidiEventQueueSizeDart _setMidiEventQueueSize;
+  late final _PlaySysexNowDart _playSysexNow;
 
   Mt32EmuBindings(this.library) {
     _createContext = library
@@ -242,6 +257,13 @@ class Mt32EmuBindings {
     _selectRendererType = library
         .lookup<NativeFunction<_SelectRendererTypeNative>>(
             'mt32emu_select_renderer_type')
+        .asFunction();
+    _setMidiEventQueueSize = library
+        .lookup<NativeFunction<_SetMidiEventQueueSizeNative>>(
+            'mt32emu_set_midi_event_queue_size')
+        .asFunction();
+    _playSysexNow = library
+        .lookup<NativeFunction<_PlaySysexNowNative>>('mt32emu_play_sysex_now')
         .asFunction();
   }
 }
@@ -335,14 +357,35 @@ class Mt32EmuLibrary {
 // Session
 // ---------------------------------------------------------------------------
 
+/// MIDI event queue size requested for every session (upstream
+/// default is 1024). The driver schedules short messages into the
+/// future by emulated MIDI transfer time, so dense music legitimately
+/// holds backlogged future events; 8192 gives headroom so a full patch
+/// dump no longer overflows a busy queue (MT32EMU_RC_QUEUE_FULL).
+const int kMt32EmuMidiEventQueueSize = 8192;
+
+/// MT32EMU_RC_QUEUE_FULL (upstream c_types.h): the event queue was
+/// full when a message was submitted. Handled non-fatally (see
+/// [Mt32EmuSynth.droppedMessageCount]).
+const int mt32emuRcQueueFull = -6;
+
 /// One open mt32emu synth session, implementing [SciMt32MessageSink].
 ///
 /// Created via [Mt32EmuSynth.open]. Every native return code is checked:
 /// a negative (error) code from ROM adds / open / play throws
 /// [Mt32EmuUnavailableException] carrying the upstream
 /// `mt32emu_return_code` value; the context is freed on partial failure
-/// (no leaked context). `playMsg`/`playSysex` queue-full (-6) errors are
-/// also thrown rather than silently dropped.
+/// (no leaked context).
+///
+/// Overflow policy: a queue-full (-6) from `playMsg`/`playSysex` drops
+/// the message, increments [droppedMessageCount], and keeps going —
+/// it must never throw into the engine tick (the SQ3 crash: a patch
+/// dump into a busy queue escaped and left the kernel stop path
+/// half-executed). All other negative codes still throw
+/// [Mt32EmuUnavailableException]. With the 8192 queue plus the
+/// dump-once session policy, a drop should be unreachable; if it ever
+/// fires, a single dropped note under pathological backlog beats
+/// crashing playback.
 ///
 /// Packed short-message word: `status | data1 << 8 | data2 << 16`, with a
 /// 0 byte for [SciMt32MessageSink]'s `data2 == -1` (one-data-byte
@@ -368,6 +411,14 @@ class Mt32EmuSynth implements SciMt32MessageSink {
 
   bool _disposed = false;
   bool _synthOpen = false;
+  int _droppedMessageCount = 0;
+
+  /// Messages dropped because the MIDI event queue was full
+  /// (MT32EMU_RC_QUEUE_FULL) since this session was opened.
+  ///
+  /// Never thrown; the message is dropped and rendering continues.
+  /// Zero in normal operation (see the overflow policy above).
+  int get droppedMessageCount => _droppedMessageCount;
 
   Mt32EmuSynth._(this._bindings);
 
@@ -439,6 +490,15 @@ class Mt32EmuSynth implements SciMt32MessageSink {
         _context, mt32emuSrcQualityGood);
     bindings._selectRendererType(_context, mt32emuRendererBit16s);
 
+    // Widen the MIDI event queue before open_synth. The return value
+    // is the actual (power-of-two) size; a mismatch is tolerated
+    // (Munt clamps to the nearest power of two — 8192 is exact, so
+    // any mismatch only means a smaller effective queue).
+    final queueSize = bindings._setMidiEventQueueSize(
+        _context, kMt32EmuMidiEventQueueSize);
+    assert(queueSize == kMt32EmuMidiEventQueueSize,
+        'mt32emu queue size $queueSize != requested $kMt32EmuMidiEventQueueSize');
+
     final rc = bindings._openSynth(_context);
     if (rc < 0) {
       throw Mt32EmuUnavailableException(
@@ -509,6 +569,11 @@ class Mt32EmuSynth implements SciMt32MessageSink {
     final packed =
         (status & 0xFF) | ((data1 & 0xFF) << 8) | (((data2 < 0 ? 0 : data2) & 0xFF) << 16);
     final rc = _bindings._playMsg(_context, packed);
+    if (rc == mt32emuRcQueueFull) {
+      // Non-fatal overflow: drop and count (see overflow policy).
+      _droppedMessageCount++;
+      return;
+    }
     if (rc < 0) {
       throw Mt32EmuUnavailableException(
           'mt32emu_play_msg failed: ${_returnCodeName(rc)} ($rc)');
@@ -521,10 +586,25 @@ class Mt32EmuSynth implements SciMt32MessageSink {
     _ensureSysexBuffer(bytes.length);
     _sysexBuffer.asTypedList(bytes.length).setAll(0, bytes);
     final rc = _bindings._playSysex(_context, _sysexBuffer, bytes.length);
+    if (rc == mt32emuRcQueueFull) {
+      // Non-fatal overflow: drop and count (see overflow policy).
+      _droppedMessageCount++;
+      return;
+    }
     if (rc < 0) {
       throw Mt32EmuUnavailableException(
           'mt32emu_play_sysex failed: ${_returnCodeName(rc)} ($rc)');
     }
+  }
+
+  /// Immediate SysEx via `mt32emu_play_sysex_now` (void in C):
+  /// bypasses the event queue entirely, so it cannot overflow.
+  @override
+  void sendSysExNow(Uint8List bytes) {
+    _checkUsable();
+    _ensureSysexBuffer(bytes.length);
+    _sysexBuffer.asTypedList(bytes.length).setAll(0, bytes);
+    _bindings._playSysexNow(_context, _sysexBuffer, bytes.length);
   }
 
   /// Renders [frames] interleaved stereo frames at the native rate into

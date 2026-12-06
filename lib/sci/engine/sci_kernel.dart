@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_agigame/audio/agi_sound_player.dart';
 import 'package:flutter_agigame/audio/midi/mt32_roms.dart';
 import 'package:flutter_agigame/audio/midi/mt32emu_ffi.dart';
+import 'package:flutter_agigame/audio/midi/sci_mt32_driver.dart';
 import 'package:flutter_agigame/audio/midi/sci_mt32_patch.dart';
 import 'package:flutter_agigame/audio/midi/sci_mt32_pcm_source.dart';
 import 'package:flutter_agigame/audio/opl/sci_adlib_driver.dart';
@@ -250,8 +251,12 @@ class SciKernel {
   SciMt32PcmSource? get activeMt32Source => _activeMt32Source;
 
   /// Whether the shared Munt synth session is open. True from the
-  /// first successful [_ensureMt32Synth] until [disposeMt32].
+  /// first successful [_ensureMt32Session] until [disposeMt32].
   bool get mt32SynthOpen => _mt32Synth != null;
+
+  /// The shared session driver, or null when no session exists.
+  /// Exposed for tests (identity across sound starts).
+  SciMt32Driver? get mt32Driver => _mt32Driver;
 
   /// Cached MT-32 patch load, keyed by [volumeManager] identity like
   /// the bank cache. Holds the last result; a null patch with a
@@ -270,10 +275,24 @@ class SciKernel {
   Mt32RomSet? _mt32Roms;
   String? _mt32RomsReason;
 
-  /// The Munt synth session. Owned by the kernel; created at most once
-  /// per kernel and reused across games (patch-independent), disposed
-  /// via [disposeMt32].
+  /// The Munt synth session. Owned by the kernel together with
+  /// [_mt32Driver] (one session = synth + driver + patch dump);
+  /// created once per (volumeManager, patch) and reused across
+  /// sounds/loops/seeks within a game, disposed via [disposeMt32].
   Mt32EmuSynth? _mt32Synth;
+
+  /// The kernel-owned MT-32 driver for the current session. The
+  /// patch dump ([SciMt32Driver.open]) runs EXACTLY ONCE, when the
+  /// session is created — never per source, reset, or stop (the
+  /// MT32EMU_RC_QUEUE_FULL crash fix).
+  SciMt32Driver? _mt32Driver;
+
+  /// The volumeManager + patch the current session is keyed to.
+  /// A different volumeManager (or a different patch object for the
+  /// same volume, which cannot happen today but is checked for
+  /// safety) invalidates the session.
+  SciVolumeManager? _mt32SessionVolume;
+  SciMt32Patch? _mt32SessionPatch;
 
   /// True while player-level volume carries the user's own gain while an
   /// AdLib source is active (see [_startSlotAudio] volume resolution).
@@ -437,20 +456,46 @@ class SciKernel {
     return null;
   }
 
-  /// Returns the shared Munt synth, opening it on first use.
+  /// Returns the shared MT-32 session {synth, driver, patch},
+  /// creating it on first use (and only then).
+  ///
+  /// A session is keyed to the [volumeManager] identity AND the
+  /// loaded patch: if either differs from the live session, the old
+  /// session is disposed whole (synth dispose frees the Munt
+  /// context; the event queue dies with it) and a fresh one is
+  /// built lazily. The patch dump ([SciMt32Driver.open], via
+  /// `sendSysExNow` so it bypasses the queue) runs EXACTLY ONCE,
+  /// inside the fresh driver construction below — within one game,
+  /// sounds, loops, seeks, stops, and resets never re-dump.
   ///
   /// Any failure (library, ROMs, open) stores its reason in
-  /// [mt32FallbackReason] and returns null. Created at most once per
-  /// kernel; reused across games (patch-independent). ROM discovery
-  /// is cached from the first attempt.
-  Mt32EmuSynth? _ensureMt32Synth() {
-    final existing = _mt32Synth;
-    if (existing != null) return existing;
+  /// [mt32FallbackReason] and returns null. ROM discovery is cached
+  /// from the first attempt.
+  ({Mt32EmuSynth synth, SciMt32Driver driver, SciMt32Patch patch})?
+      _ensureMt32Session(SciMt32Patch patch) {
+    final vol = volumeManager;
+    final existingSynth = _mt32Synth;
+    final existingDriver = _mt32Driver;
+    if (existingSynth != null &&
+        existingDriver != null &&
+        identical(_mt32SessionVolume, vol) &&
+        identical(_mt32SessionPatch, patch)) {
+      _mt32FallbackReason = null;
+      return (synth: existingSynth, driver: existingDriver, patch: patch);
+    }
+    // Session invalidated: dispose the old one whole and build anew.
+    if (existingSynth != null) {
+      disposeMt32();
+    } else {
+      _mt32Driver = null;
+      _mt32SessionVolume = null;
+      _mt32SessionPatch = null;
+    }
     Mt32RomSet? roms = _mt32Roms;
     if (roms == null && _mt32RomsReason == null) {
       roms = findMt32Roms(
         configuredDir: mt32RomDirectory,
-        gameDirectory: volumeManager?.gameDirectory,
+        gameDirectory: vol?.gameDirectory,
       );
       _mt32Roms = roms;
       if (roms == null) {
@@ -469,21 +514,29 @@ class SciKernel {
         controlRomPath: roms.controlPath,
         pcmRomPath: roms.pcmPath,
       );
+      // The one and only patch dump for this session.
+      final driver = SciMt32Driver(patch: patch, sink: synth)..open();
       _mt32Synth = synth;
+      _mt32Driver = driver;
+      _mt32SessionVolume = vol;
+      _mt32SessionPatch = patch;
       _mt32FallbackReason = null;
-      return synth;
+      return (synth: synth, driver: driver, patch: patch);
     } catch (e) {
       _mt32FallbackReason = e.toString();
       return null;
     }
   }
 
-  /// Disposes the shared Munt synth session and clears the ROM
-  /// discovery state. Called from kernel teardown. Idempotent; safe
-  /// when no synth was ever opened.
+  /// Disposes the shared Munt synth session (synth + driver + keys)
+  /// and clears the ROM discovery state. Called from kernel
+  /// teardown. Idempotent; safe when no synth was ever opened.
   void disposeMt32() {
     _mt32Synth?.dispose();
     _mt32Synth = null;
+    _mt32Driver = null;
+    _mt32SessionVolume = null;
+    _mt32SessionPatch = null;
     _mt32Roms = null;
     _mt32RomsReason = null;
   }
@@ -3143,16 +3196,18 @@ class SciKernel {
         _mt32FallbackReason = 'SCI1 MT-32 tracks not yet supported';
       } else {
         final patch = _ensureMt32Patch();
-        final synth = patch == null ? null : _ensureMt32Synth();
-        if (patch != null && synth != null) {
+        final session =
+            patch == null ? null : _ensureMt32Session(patch);
+        if (patch != null && session != null) {
           // Dispose any previous source first (loop replay recreates
-          // it). The shared synth survives (patch-independent).
+          // it). The shared session (synth + driver + one dump)
+          // survives across sounds within a game.
           _clearActiveAdLibSource();
           _mt32FallbackReason = null;
           final source = SciMt32PcmSource(
             track,
-            patch: patch,
-            synth: synth,
+            driver: session.driver,
+            synth: session.synth,
             outputSampleRate: synthesizerConfig.sampleRate,
             masterVolume: _masterVolume,
           );

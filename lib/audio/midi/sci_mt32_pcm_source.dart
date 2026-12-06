@@ -25,11 +25,15 @@
 // slightly between fresh context instances (~2% of samples off by
 // up to 16 LSB on the synthetic fixtures) even for identical
 // message streams, so cross-instance comparisons are only exact
-// up to that bound. [reset] performs a full patch dump again
-// ([SciMt32Driver.open]) so every reset starts from a fresh patch
-// state (optimization follow-up: skip the dump when the previous
-// source already initialized the same synth with the same patch).
-// [seekToFrame] is the reset+discard pattern.
+// up to that bound. [reset] no longer re-dumps the patch: the
+// patch dump ([SciMt32Driver.open]) happens EXACTLY ONCE per
+// kernel MT-32 session (see SciKernel._ensureMt32Session), owned
+// by the kernel-owned driver this source is handed. Synth timbre
+// state persists across seeks/resets within a session, matching
+// hardware; part assignment + reverb are re-sent per [reset] via
+// [SciMt32Driver.initTrack], which restores stream-ordered state
+// without touching timbres. [seekToFrame] is the reset+discard
+// pattern.
 //
 // Native rate comes from [Mt32EmuSynth.nativeSampleRate] (32000 with
 // the M2 session pins: DIGITAL_ONLY, native render). The rate is
@@ -59,13 +63,23 @@ final class _FilteredEvent {
 
 class SciMt32PcmSource extends PcmSource {
   final SciMidiTrack track;
-  final SciMt32Patch patch;
+
+  /// Kernel-owned driver (shared across sources in one session).
+  /// The patch dump ([SciMt32Driver.open]) is owned by the kernel
+  /// session creation, NOT by this source; [reset] never re-dumps.
+  final SciMt32Driver driver;
+
   final Mt32EmuSynth synth;
   final int outputSampleRate;
   final int tailTicks;
   int _masterVolume;
 
-  late SciMt32Driver _driver;
+  /// The MT-32 patch, delegated to the session [driver]'s patch.
+  SciMt32Patch get patch => driver.patch;
+
+  /// The driver, for debug/testing (mirrors the AdLib source's
+  /// debugDriver).
+  SciMt32Driver get debugDriver => driver;
   late final Set<int> _mask;
   late final List<_FilteredEvent> _filtered;
   late final int _endTick;
@@ -107,7 +121,7 @@ class SciMt32PcmSource extends PcmSource {
 
   SciMt32PcmSource(
     this.track, {
-    required this.patch,
+    required this.driver,
     required this.synth,
     this.outputSampleRate = 44100,
     int masterVolume = 15,
@@ -185,14 +199,15 @@ class SciMt32PcmSource extends PcmSource {
       _histLeft[i] = 0;
       _histRight[i] = 0;
     }
-    _driver = SciMt32Driver(patch: patch, sink: synth);
-    // Full patch dump per reset: deterministic synth state. This
-    // mirrors the AdLib source ordering (open / setMasterVolume /
-    // initTrack). Optimization follow-up: when the kernel replays on
-    // the same synth+patch, the dump could be skipped.
-    _driver.open();
-    _driver.setMasterVolume(_masterVolume);
-    _driver.initTrack(track);
+    // No patch dump here: [driver] is the kernel session driver,
+    // whose open() ran exactly once at session creation. A reset
+    // (every StreamingPcmPlayer.stop -> source.reset()) only needs
+    // stream-ordered state: all-notes-off, master volume, then
+    // part assignment + reverb via initTrack. Timbre state persists
+    // in the synth across resets within a session (hardware-like).
+    driver.allNotesOff();
+    driver.setMasterVolume(_masterVolume);
+    driver.initTrack(track);
     _everOpened = true;
   }
 
@@ -344,10 +359,10 @@ class SciMt32PcmSource extends PcmSource {
       }
       if (nextDispatch <= _generated) {
         if (_eventIdx < _filtered.length) {
-          _driver.handleEvent(_filtered[_eventIdx].event);
+          driver.handleEvent(_filtered[_eventIdx].event);
           _eventIdx++;
         } else {
-          _driver.allNotesOff();
+          driver.allNotesOff();
           _didAllNotesOff = true;
         }
         continue;
@@ -369,12 +384,8 @@ class SciMt32PcmSource extends PcmSource {
 
   void setMasterVolume(int volume) {
     _masterVolume = volume.clamp(0, 15);
-    _driver.setMasterVolume(_masterVolume);
+    driver.setMasterVolume(_masterVolume);
   }
-
-  /// The driver, for debug/testing (mirrors the AdLib source's
-  /// debugDriver).
-  SciMt32Driver get debugDriver => _driver;
 
   /// The shared synth (owned by the kernel; this source never
   /// disposes it).
@@ -385,7 +396,7 @@ class SciMt32PcmSource extends PcmSource {
   @override
   void dispose() {
     if (_everOpened) {
-      _driver.allNotesOff();
+      driver.allNotesOff();
     }
   }
 }

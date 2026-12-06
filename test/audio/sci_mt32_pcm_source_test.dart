@@ -21,6 +21,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_agigame/audio/midi/mt32_roms.dart';
 import 'package:flutter_agigame/audio/midi/mt32emu_ffi.dart';
+import 'package:flutter_agigame/audio/midi/sci_mt32_driver.dart';
 import 'package:flutter_agigame/audio/midi/sci_mt32_pcm_source.dart';
 import 'package:flutter_agigame/audio/midi/sci_mt32_patch.dart';
 import 'package:flutter_agigame/sci/engine/sci_midi_track.dart';
@@ -77,6 +78,50 @@ Mt32EmuSynth _openSynth() {
     controlRomPath: _locateRom('CM32L_CONTROL.ROM'),
     pcmRomPath: _locateRom('CM32L_PCM.ROM'),
   );
+}
+
+/// Session driver for one synth: the patch dump runs EXACTLY ONCE
+/// here (mirroring the kernel session). Tests sharing a synth
+/// across sources share this driver; tests with two synths build
+/// one driver per synth (each synth gets exactly one dump).
+SciMt32Driver _openDriver(Mt32EmuSynth synth, [SciMt32Patch? patch]) {
+  final driver =
+      SciMt32Driver(patch: patch ?? makePatch(), sink: synth)..open();
+  return driver;
+}
+
+/// Convenience: session driver + source in one call.
+SciMt32PcmSource _makeSource(Mt32EmuSynth synth, SciMidiTrack track,
+    {int masterVolume = 15}) {
+  return SciMt32PcmSource(track,
+      driver: _openDriver(synth), synth: synth, masterVolume: masterVolume);
+}
+
+/// Delegating sink wrapping a real synth, counting sendSysExNow
+/// calls (the patch dump) so the regression test can prove the
+/// dump happened exactly once across construct + reset + a second
+/// source on the same driver.
+final class CountingSink implements SciMt32MessageSink {
+  final Mt32EmuSynth synth;
+  int nowCount = 0;
+  int queuedCount = 0;
+  CountingSink(this.synth);
+
+  @override
+  void sendShortMessage(int status, int data1, int data2) =>
+      synth.sendShortMessage(status, data1, data2);
+
+  @override
+  void sendSysEx(Uint8List bytes) {
+    queuedCount++;
+    synth.sendSysEx(bytes);
+  }
+
+  @override
+  void sendSysExNow(Uint8List bytes) {
+    nowCount++;
+    synth.sendSysExNow(bytes);
+  }
 }
 
 // --- fixtures (synthetic; mirrors M1 driver-test builders) ---
@@ -261,8 +306,7 @@ void main() {
       if (_skipIfNoRoms()) return;
       final synth = _openSynth();
       addTearDown(synth.dispose);
-      final source = SciMt32PcmSource(makeTrack(),
-          patch: makePatch(), synth: synth);
+      final source = _makeSource(synth, makeTrack());
       expect(source.totalFrames, (_kTotalTicks + _kTailTicks) * _kOutRate ~/ 60);
       expect(source.channels, 2);
       expect(source.sampleRate, _kOutRate);
@@ -274,8 +318,7 @@ void main() {
       final synth = _openSynth();
       addTearDown(synth.dispose);
       expect(synth.nativeSampleRate, 32000);
-      final source = SciMt32PcmSource(makeTrack(),
-          patch: makePatch(), synth: synth);
+      final source = _makeSource(synth, makeTrack());
       final total = source.totalFrames!;
       final out = _render(source, total, 8192);
       final peak = _peak(out);
@@ -295,8 +338,7 @@ void main() {
       if (_skipIfNoRoms()) return;
       final synth = _openSynth();
       addTearDown(synth.dispose);
-      final source = SciMt32PcmSource(makeRhythmOnlyTrack(),
-          patch: makePatch(), synth: synth);
+      final source = _makeSource(synth, makeRhythmOnlyTrack());
       final out = _render(source, source.totalFrames!, 8192);
       final peak = _peak(out);
       // ignore: avoid_print
@@ -311,10 +353,8 @@ void main() {
       final synthB = _openSynth();
       addTearDown(synthA.dispose);
       addTearDown(synthB.dispose);
-      final a = SciMt32PcmSource(makeTrack(),
-          patch: makePatch(), synth: synthA);
-      final b = SciMt32PcmSource(makeTrack(),
-          patch: makePatch(), synth: synthB);
+      final a = _makeSource(synthA, makeTrack());
+      final b = _makeSource(synthB, makeTrack());
       final total = a.totalFrames!;
       final oneShot = _render(a, total, total);
       final split = _render(b, total, 137);
@@ -336,10 +376,8 @@ void main() {
       addTearDown(synthA.dispose);
       addTearDown(synthB.dispose);
       const mid = 50000;
-      final a = SciMt32PcmSource(makeTrack(),
-          patch: makePatch(), synth: synthA)..seekToFrame(mid);
-      final b = SciMt32PcmSource(makeTrack(),
-          patch: makePatch(), synth: synthB);
+      final a = _makeSource(synthA, makeTrack())..seekToFrame(mid);
+      final b = _makeSource(synthB, makeTrack());
       b.renderInto(Int16List(mid * 2), mid);
       expect(a.positionFrames, mid);
       expect(b.positionFrames, mid);
@@ -357,10 +395,9 @@ void main() {
       final synthQuiet = _openSynth();
       addTearDown(synthLoud.dispose);
       addTearDown(synthQuiet.dispose);
-      final loud = SciMt32PcmSource(makeTrack(),
-          patch: makePatch(), synth: synthLoud);
-      final quiet = SciMt32PcmSource(makeTrack(),
-          patch: makePatch(), synth: synthQuiet, masterVolume: 0);
+      final loud = _makeSource(synthLoud, makeTrack());
+      final quiet =
+          _makeSource(synthQuiet, makeTrack(), masterVolume: 0);
       final total = loud.totalFrames!;
       final loudPeak = _peak(_render(loud, total, 8192));
       final quietOut = _render(quiet, total, 8192);
@@ -377,17 +414,55 @@ void main() {
       if (_skipIfNoRoms()) return;
       final synth = _openSynth();
       addTearDown(synth.dispose);
+      // One session driver shared by both sources (kernel model).
+      final driver = _openDriver(synth);
       final first = SciMt32PcmSource(makeTrack(),
-          patch: makePatch(), synth: synth);
+          driver: driver, synth: synth);
       first.dispose();
       // A second source on the same synth still renders.
       final second = SciMt32PcmSource(makeTrack(),
-          patch: makePatch(), synth: synth);
+          driver: driver, synth: synth);
       final out = _render(second, second.totalFrames!, 8192);
       final peak = _peak(out);
       // ignore: avoid_print
       print('second-source peak=$peak');
       expect(peak, greaterThan(1000));
+    });
+
+    test('MT-32 queue-full regression: reset() dumps nothing, no throw',
+        () {
+      if (_skipIfNoLibrary()) return;
+      if (_skipIfNoRoms()) return;
+      final synth = _openSynth();
+      addTearDown(synth.dispose);
+      final counting = CountingSink(synth);
+      final driver =
+          SciMt32Driver(patch: makePatch(), sink: counting)..open();
+      final dumpsAfterOpen = counting.nowCount;
+      expect(dumpsAfterOpen, greaterThan(0));
+
+      final source = SciMt32PcmSource(makeTrack(),
+          driver: driver, synth: synth);
+      // Construction (reset) must not dump.
+      expect(counting.nowCount, dumpsAfterOpen);
+
+      // The StreamingPcmPlayer.stop path: render, stop/reset, render.
+      // 44100 frames covers the note (on at tick 30 of 120).
+      final before = _render(source, 44100, 8192);
+      expect(_peak(before), greaterThan(0));
+      expect(() => source.reset(), returnsNormally);
+      expect(counting.nowCount, dumpsAfterOpen);
+      final after = _render(source, 44100, 8192);
+      expect(_peak(after), greaterThan(0));
+      expect(counting.nowCount, dumpsAfterOpen);
+      expect(synth.droppedMessageCount, 0);
+
+      // A second source on the same driver: still exactly one dump.
+      final second = SciMt32PcmSource(makeTrack(),
+          driver: driver, synth: synth);
+      expect(counting.nowCount, dumpsAfterOpen);
+      expect(_peak(_render(second, 44100, 8192)), greaterThan(0));
+      expect(counting.nowCount, dumpsAfterOpen);
     });
 
     test('explicit bogus libraryPath throws Mt32EmuUnavailableException', () {

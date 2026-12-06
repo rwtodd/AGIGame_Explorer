@@ -58,7 +58,10 @@ const int kSciMt32VolumeUnknown = -1;
 /// This is the ONLY surface the M2 FFI layer implements:
 /// - [sendShortMessage] maps to Munt `playMsg` (a status byte plus one
 ///   or two 7-bit data bytes; MIDI 1.0 packed-short convention).
-/// - [sendSysEx] maps to Munt `playSysex` (a complete F0..F7 buffer).
+/// - [sendSysEx] maps to Munt `playSysex` (a complete F0..F7 buffer),
+///   queued behind short messages in emulated-MIDI time.
+/// - [sendSysExNow] maps to Munt `playSysexNow` (the same buffer,
+///   applied immediately, bypassing the queue).
 abstract class SciMt32MessageSink {
   /// Sends one short (channel) message.
   ///
@@ -72,6 +75,13 @@ abstract class SciMt32MessageSink {
   /// Sends one complete SysEx message as a full F0..F7 buffer
   /// (Munt `playSysex` takes exactly this shape).
   void sendSysEx(Uint8List bytes);
+
+  /// Sends one complete SysEx message immediately ("now").
+  ///
+  /// Now = immediate config writes that must not queue behind note
+  /// traffic (patch dumps). The default implementation forwards to
+  /// [sendSysEx]; backends with an immediate path override it.
+  void sendSysExNow(Uint8List bytes) => sendSysEx(bytes);
 }
 
 /// MT-32 driver over an injected [SciMt32MessageSink].
@@ -150,20 +160,26 @@ final class SciMt32Driver implements SierraMidiDevice {
   /// [SciMt32SysExMessage]), then the default reverb when the patch
   /// defines one, and resets per-channel tracked state.
   ///
+  /// The dump goes via [SciMt32MessageSink.sendSysExNow] (immediate,
+  /// bypassing the MIDI event queue): it is session config, not
+  /// stream-ordered note traffic, and a queued dump into a busy queue
+  /// can overflow it (MT32EMU_RC_QUEUE_FULL). Part-assignment
+  /// ([initTrack]) and in-stream SysEx stay on the queued path.
+  ///
   /// Idempotent-shaped: calling it again performs a full re-init.
   /// Master volume is preserved across re-init (it is a driver-level
   /// setting, not device state).
   @override
   void open() {
     for (final message in sciMt32InitSequence(patch)) {
-      sink.sendSysEx(message.toBytes());
+      sink.sendSysExNow(message.toBytes());
     }
     final defaultReverb = patch.defaultReverbIndex;
     if (_patchHasReverb && defaultReverb >= 0 &&
         defaultReverb < kSciMt32ReverbConfigCount) {
       final message = sciMt32ReverbMessage(patch, defaultReverb);
       if (message != null) {
-        sink.sendSysEx(message.toBytes());
+        sink.sendSysExNow(message.toBytes());
         _currentReverbIndex = defaultReverb;
       }
     } else {

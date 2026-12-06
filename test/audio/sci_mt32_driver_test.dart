@@ -13,10 +13,17 @@ import 'package:flutter_agigame/audio/midi/sci_mt32_sysex.dart';
 import 'package:flutter_agigame/audio/midi/sierra_midi_device.dart';
 import 'package:flutter_agigame/sci/engine/sci_midi_track.dart';
 
-/// Recording fake [SciMt32MessageSink].
+/// Recording fake [SciMt32MessageSink]. Queued ([sendSysEx]) vs
+/// immediate ([sendSysExNow]) SysEx are recorded separately: the
+/// patch dump must arrive via Now only.
 final class FakeSink implements SciMt32MessageSink {
   final List<(int, int, int)> short = [];
+
+  /// Queued SysEx (sendSysEx): part assignment, in-stream SysEx.
   final List<Uint8List> sysex = [];
+
+  /// Immediate SysEx (sendSysExNow): the open() patch dump.
+  final List<Uint8List> sysexNow = [];
 
   @override
   void sendShortMessage(int status, int data1, int data2) {
@@ -28,9 +35,15 @@ final class FakeSink implements SciMt32MessageSink {
     sysex.add(Uint8List.fromList(bytes));
   }
 
+  @override
+  void sendSysExNow(Uint8List bytes) {
+    sysexNow.add(Uint8List.fromList(bytes));
+  }
+
   void clear() {
     short.clear();
     sysex.clear();
+    sysexNow.clear();
   }
 }
 
@@ -145,11 +158,13 @@ void main() {
 
       final expected = sciMt32InitSequence(patch).map((m) => m.toBytes()).toList();
       final reverb = sciMt32ReverbMessage(patch, 3)!.toBytes();
-      expect(sink.sysex.length, expected.length + 1);
+      // The dump bypasses the queue: all via sendSysExNow, nothing queued.
+      expect(sink.sysex, isEmpty);
+      expect(sink.sysexNow.length, expected.length + 1);
       for (var i = 0; i < expected.length; i++) {
-        expect(sink.sysex[i], expected[i], reason: 'init message $i');
+        expect(sink.sysexNow[i], expected[i], reason: 'init message $i');
       }
-      expect(sink.sysex.last, reverb);
+      expect(sink.sysexNow.last, reverb);
     });
 
     test('open() is idempotent-shaped (full re-init on second call)', () {
@@ -157,9 +172,24 @@ void main() {
       final sink = FakeSink();
       final d = SciMt32Driver(patch: patch, sink: sink);
       d.open();
-      final count = sink.sysex.length;
+      final count = sink.sysexNow.length;
       d.open();
-      expect(sink.sysex.length, count * 2);
+      expect(sink.sysexNow.length, count * 2);
+      expect(sink.sysex, isEmpty);
+    });
+
+    test('initTrack part assignment stays on the queued path', () {
+      final patch = makePatch();
+      final sink = FakeSink();
+      final d = SciMt32Driver(patch: patch, sink: sink);
+      d.open();
+      sink.clear();
+      d.initTrack(makeTrack(lateMasks: {1: 0x01}));
+      expect(sink.sysexNow, isEmpty);
+      expect(sink.sysex, hasLength(1));
+      expect(partAssignmentOf(sink), [
+        1, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
+      ]);
     });
 
     test('capabilities: mt32 filter, 32 partials, patch bank required', () {

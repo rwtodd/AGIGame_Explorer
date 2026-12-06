@@ -22,6 +22,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_agigame/audio/agi_sound_player.dart';
 import 'package:flutter_agigame/audio/midi/mt32_roms.dart';
+import 'package:flutter_agigame/audio/midi/sci_mt32_pcm_source.dart';
 import 'package:flutter_agigame/audio/midi/sci_mt32_patch.dart';
 import 'package:flutter_agigame/sci/engine/sci_kernel.dart';
 import 'package:flutter_agigame/sci/engine/sci_seg_manager.dart';
@@ -191,6 +192,17 @@ double _rms(Int16List samples) {
   return sqrt(sum / samples.length);
 }
 
+/// Renders [frames] frames from an MT-32 PCM source.
+Int16List _renderSource(SciMt32PcmSource source, int frames) {
+  final buf = Int16List(frames * 2);
+  var done = 0;
+  while (done < frames) {
+    done += source.renderInto(buf, frames - done);
+    if (done >= frames) break;
+  }
+  return buf;
+}
+
 void main() {
   group('SciKernel MT-32 streaming (M3)', () {
     late SciSegManager segMan;
@@ -290,6 +302,36 @@ void main() {
       print('kernel MT-32 render peak=$peak rms=${rms.toStringAsFixed(1)}');
       expect(peak, greaterThan(1000));
       expect(rms, greaterThan(10));
+    });
+
+    test('two sequential sound starts reuse the same synth session',
+        () async {
+      if (_skipIfNoLibraryOrRoms()) return;
+      kernel.mt32RomDirectory = _locateRomDir()!;
+      kernel.sciMusicDevice = SciMusicDevice.mt32;
+      play();
+      await settle();
+      expect(kernel.mt32SynthOpen, isTrue);
+      expect(kernel.mt32FallbackReason, isNull);
+      final firstSource = kernel.activeMt32Source!;
+      final firstDriver = kernel.mt32Driver;
+      expect(firstDriver, isNotNull);
+      final firstPeak = _peak(
+          _renderSource(firstSource, 44100));
+      expect(firstPeak, greaterThan(1000));
+
+      // Stop (the crash path) then start again: same session drives
+      // the second source — no fallback, no re-dump, non-silent.
+      kernel.call(vm, 0x31, 2, [const SciReg.fromInt(5), soundObj.pos]);
+      play();
+      await settle();
+      expect(kernel.activeMt32Source, isNotNull);
+      expect(kernel.mt32SynthOpen, isTrue);
+      expect(kernel.mt32FallbackReason, isNull);
+      expect(identical(kernel.mt32Driver, firstDriver), isTrue);
+      final secondPeak = _peak(
+          _renderSource(kernel.activeMt32Source!, 44100));
+      expect(secondPeak, greaterThan(1000));
     });
 
     test('SCI1 track under mt32 => legacy with SCI1 reason', () async {
