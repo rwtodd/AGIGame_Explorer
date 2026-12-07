@@ -147,8 +147,18 @@ class SciMt32PcmSource extends PcmSource {
     _filtered = <_FilteredEvent>[];
     for (final e in track.events) {
       if (e.tick > _endTick) continue;
-      if (e.channel == 15) continue;
-      if (e.channel >= 0 && !_mask.contains(e.channel)) continue;
+      // Channel 15 carries cues/signals (kernel-side), never notes —
+      // except SetReverb (CC 0x50), the SCI1 per-sound reverb select,
+      // which must reach the driver (34 of QFG2's MT-32 renditions
+      // carry one at tick 0).
+      if (e.channel == 15 &&
+          !(e.kind == SciMidiEventKind.controlChange &&
+              e.data1 == kSciMt32CcSetReverb)) {
+        continue;
+      }
+      if (e.channel >= 0 && e.channel != 15 && !_mask.contains(e.channel)) {
+        continue;
+      }
       _filtered.add(_FilteredEvent(e, _frameForTick(e.tick, _nativeRate)));
     }
     _endFrameNative = _frameForTick(_endTick, _nativeRate);

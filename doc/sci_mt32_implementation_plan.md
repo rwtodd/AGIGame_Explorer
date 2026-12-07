@@ -322,16 +322,52 @@ as a someday project; not a prerequisite for anything.
   all sounds, head-render), Windows DLL build + smoke test,
   listening pass against ScummVM captures for PQ2/KQ4/QFG1.
   Default-device discussion only after M5, as its own change.
+- **Track B addendum (SCI1 MT-32, 2026-12-06).** SCI1 resources
+  carry one device track per type (from each ScummVM driver's
+  `getPlayId()` for versions above SCI0-late): 0x00 AdLib/FB-01,
+  0x07 General MIDI, 0x08 Casio, 0x09 CMS, 0x0C native MT-32,
+  0x12 PC speaker, 0x13 PCjr, 0xF0 digital/priority pseudo-track.
+  The parser now selects by type (`sci1TrackType`, default 0x00) and
+  records the rendition in `SciMidiTrack.sci1TrackType`; the kernel
+  loads 0x0C when the device is MT-32 (resource-level QFG2 proof:
+  sound 700 is 0x0C-only, sound 10 has both; sound 700 renders
+  non-silent through real Munt, peak 1249). `initTrack` no-ops for
+  SCI1, matching the reference driver (no part assignment; default
+  parts/reverb). Deferred: per-sound song reverb (the reference
+  reads it from the control-channel stream; the data model does not
+  expose it), GM-track (0x07) fallback.
+- **Packaged-app dylib lookup (2026-12-06).**
+  `Mt32EmuLibrary.load` tries, after explicit/env: `../Frameworks/`,
+  `../Resources/`, and the executable directory (macOS .app bundle
+  layout), then the dev-repo paths, then the bare name.
+  `tool/build_mt32emu.sh --dest <path>` (or `MT32EMU_DEST`) copies
+  the universal dylib into the bundle; re-sign the .app afterwards
+  (no install-name/rpath work needed: opened by absolute path).
+  Verified by the script's real build + copy, not by running a
+  packaged app.
 
-## Open questions to settle in M0–M2
+## Open questions / remaining work (updated 2026-12-05, post-M4)
 
-- Does our early KQ4 copy's `MT32.DRV` match one of the three
-  known embedded-data sizes, or is it a fourth layout? (Measure;
-  the file is local.)
-- Munt rendering-ahead latency vs our block-pull: render in
-  synth-native blocks and let the existing lookahead absorb it,
-  or cap dispatch granularity per block like the OPL source does.
-- Windows distribution: build machine availability for the DLL;
-  until then MT-32 is macOS-first (matches project platform focus),
-  with the device reporting unavailable on Windows rather than
-  hiding.
+Settled during M0–M4: early KQ4's `MT32.DRV` is the known
+1,747-byte layout and parses; block-pull rendering at native
+32 kHz with the existing lookahead works (dispatch capped per
+native block like the OPL source).
+
+Still open:
+
+- **M5 soak + Windows**: corpus-wide soak ran at boot level for
+  all 11 local titles × 3 devices (0 exceptions); a longer
+  per-title play soak and the Windows DLL build/packaging remain.
+  MT-32 is macOS-first until then.
+- **SCI1 remainder**: per-sound reverb (CC 0x50) is wired;
+  deferred items are SCI1.1 FileIO subops 11/12 (Rename/Copy),
+  GM-track (0x07) fallback, and `Lock` (0x7A in QFG2's vocab —
+  needs resource lock counters this engine doesn't model).
+- **KQ4-SCI "boot stall" — resolved, not a bug**: headless boot
+  stops at pic 991 because that is the manual copy-protection
+  prompt; typing the protection word (BOBALU in this version)
+  advances it (pic 991 → 698, audio playing). Sounds being
+  initialized-but-unplayed at the prompt is correct behavior.
+- Patch dump is re-sent only once per session now; a future
+  optimization could also skip re-dump across same-game restarts
+  if session reuse ever spans them.

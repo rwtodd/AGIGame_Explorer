@@ -39,6 +39,12 @@ const int kSciMt32PartUnassigned = 0x10;
 /// MT-32 and handled entirely inside the reference driver).
 const int kSciMt32CcVoiceMapping = 0x4B;
 
+/// Sierra SetReverb controller (SCI1 per-sound reverb): value is a
+/// reverb config index 0..10, or 127 meaning "the patch default".
+/// Consumed by the driver (turned into a reverb SysEx), never
+/// forwarded as a raw CC — the MT-32 would ignore CC 80 anyway.
+const int kSciMt32CcSetReverb = 0x50;
+
 /// CC for channel volume. The driver stores the raw value per channel
 /// and forwards it scaled by master volume (see [_scaleVolume]).
 const int kSciMt32CcChannelVolume = 0x07;
@@ -192,8 +198,12 @@ final class SciMt32Driver implements SierraMidiDevice {
   /// Applies header channel init before any event.
   ///
   /// SCI1 tracks are a complete no-op (even the reverb reset is
-  /// skipped): per-sound SCI1 device-track selection is future work
-  /// (documented here; M3 may revisit it).
+  /// skipped): the SCI1 rendition is already device-specific (the
+  /// parser selects the native type-0x0C MT-32 track), so no part
+  /// assignment is needed, and the reference MIDI driver likewise
+  /// returns immediately for versions above SCI0-late. SCI1 channel
+  /// data therefore flows through with the session's default part
+  /// assignment and default reverb.
   ///
   /// For SCI0, order mirrors the reference: reverb reset first, then
   /// the caps gate, then the part assignment.
@@ -356,6 +366,16 @@ final class SciMt32Driver implements SierraMidiDevice {
   }
 
   void _handleControlChange(int channel, int controller, int value) {
+    if (controller == kSciMt32CcSetReverb) {
+      // SCI1 per-sound reverb (reference: any channel, value 127
+      // selects the global/patch default). Out-of-range values are
+      // ignored rather than throwing into the sequencer.
+      final index = value == 127 ? patch.defaultReverbIndex : value;
+      if (index >= 0 && index < kSciMt32ReverbConfigCount) {
+        setReverb(index);
+      }
+      return;
+    }
     if (controller == kSciMt32CcVoiceMapping) {
       // Sierra voice mapping: swallowed, never forwarded.
       return;

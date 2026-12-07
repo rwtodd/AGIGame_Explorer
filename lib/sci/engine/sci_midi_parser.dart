@@ -40,13 +40,18 @@ class SciMidiParser {
   /// anything shorter as early, matching the legacy parser's default. The
   /// variant is early for header sizes below 33 and late otherwise. Throws
   /// [FormatException] when [data] is shorter than the header it claims.
+  ///
+  /// [sci1TrackType] selects which SCI1 device track to parse (default
+  /// [Sci1TrackType.adLib]); it is ignored for SCI0. Throws
+  /// [FormatException] when the SCI1 resource has no track of that type.
   static SciMidiTrack parse(
     Uint8List data, {
     int? headerSize,
     SciMidiSoundFormat soundFormat = SciMidiSoundFormat.sci0,
+    int sci1TrackType = Sci1TrackType.adLib,
   }) {
     if (soundFormat == SciMidiSoundFormat.sci1MultiTrack) {
-      return _parseSci1MultiTrack(data);
+      return _parseSci1MultiTrack(data, sci1TrackType);
     }
     final effectiveHeader = headerSize ??
         (data.length >= headerLate
@@ -149,7 +154,42 @@ class SciMidiParser {
     );
   }
 
-  /// Parses [data] as an SCI1 multi-track sound resource.
+  /// Device-track types present in an SCI1 multi-track [data], in header
+  /// order (including 0xF0 when the digital/priority pseudo-track exists).
+  /// Returns an empty list for a truncated/malformed header; never throws.
+  static List<int> sci1TrackTypes(Uint8List data) {
+    final types = <int>[];
+    var pos = 0;
+    while (pos < data.length) {
+      final type = data[pos++];
+      if (type == 0xFF) {
+        return types;
+      }
+      if (type == Sci1TrackType.digital) {
+        // One 6-byte priority entry, then the 0xFF list terminator.
+        if (pos + 6 >= data.length || data[pos + 6] != 0xFF) return types;
+        pos += 7;
+        types.add(type);
+        continue;
+      }
+      var complete = false;
+      while (pos < data.length) {
+        if (data[pos] == 0xFF) {
+          pos++;
+          complete = true;
+          break;
+        }
+        if (pos + 6 > data.length) return types;
+        pos += 6;
+      }
+      if (!complete) return types;
+      types.add(type);
+    }
+    return types;
+  }
+
+  /// Parses [data] as an SCI1 multi-track sound resource, selecting the
+  /// device track of [sci1TrackType].
   ///
   /// Header layout: a sequence of device tracks, each starting with one
   /// type byte followed by 6-byte channel descriptors (unknown u16 ignored,
@@ -157,9 +197,16 @@ class SciMidiParser {
   /// byte in a track-type position ends the header. Track type 0xF0 is the
   /// digital/priority pseudo-track and carries one 6-byte entry whose first
   /// byte is a priority. Throws [FormatException] when the header is
-  /// truncated/incomplete or no type-0 (AdLib) track exists. The header table
-  /// selects the first type-0 track; every other device track is ignored.
-  static SciMidiTrack _parseSci1MultiTrack(Uint8List data) {
+  /// truncated/incomplete, when [sci1TrackType] is 0xF0 (the pseudo-track
+  /// is not a device track), or when no track of [sci1TrackType] exists.
+  /// The header table selects the first track of the requested type;
+  /// every other device track is ignored.
+  static SciMidiTrack _parseSci1MultiTrack(Uint8List data, int sci1TrackType) {
+    if (sci1TrackType == Sci1TrackType.digital) {
+      throw FormatException(
+          'SCI1 sound resource: track type 0xF0 is the digital/priority '
+          'pseudo-track, not a device track');
+    }
     final tracks = <_Sci1TrackHeader>[];
     var pos = 0;
     var headerComplete = false;
@@ -218,14 +265,14 @@ class SciMidiParser {
 
     _Sci1TrackHeader? selected;
     for (final track in tracks) {
-      if (track.type == 0) {
+      if (track.type == sci1TrackType) {
         selected = track;
         break;
       }
     }
     if (selected == null) {
       throw FormatException(
-          'SCI1 sound resource has no type-0 (AdLib) track');
+          'SCI1 sound resource has no type-0x${sci1TrackType.toRadixString(16).padLeft(2, '0')} track');
     }
 
     var isTruncated = false;
@@ -474,10 +521,12 @@ class SciMidiParser {
       tail.add(Uint8List.sublistView(data, channel.remainderStart, channel.end));
     }
 
-    // Synthesized late-equivalent channel inits for the existing driver:
+    // Synthesized late-equivalent channel inits for the existing drivers:
     // requested voices are the summed poly nibbles of the descriptors on
-    // each logical channel and the play mask is the late AdLib bit 0x04.
-    // These are not literal header bytes from the SCI1 table.
+    // each logical channel and the play mask is the late bit of the
+    // selected device (AdLib 0x04, MT-32 0x01, ...). These are not literal
+    // header bytes from the SCI1 table.
+    final playMask = Sci1TrackType.latePlayMaskForType(sci1TrackType);
     final voicesByChannel = <int, int>{};
     for (final channel in midiDescriptors) {
       voicesByChannel.update(channel.logicalChannel,
@@ -488,15 +537,16 @@ class SciMidiParser {
       final hasDescriptor = voicesByChannel.containsKey(ch);
       return SciMidiChannelInit(
         channel: ch,
-        rawBytes: [voices, hasDescriptor ? 0x04 : 0x00],
+        rawBytes: [voices, hasDescriptor ? playMask : 0x00],
         requestedVoices: voices,
-        playMask: hasDescriptor ? 0x04 : 0x00,
+        playMask: hasDescriptor ? playMask : 0x00,
       );
     });
 
     return SciMidiTrack(
       variant: SciMidiHeaderVariant.late,
       soundFormat: SciMidiSoundFormat.sci1MultiTrack,
+      sci1TrackType: selected.type,
       headerSize: pos,
       flagsByte: selected.type,
       hasDigitalSample: hasDigitalSample,

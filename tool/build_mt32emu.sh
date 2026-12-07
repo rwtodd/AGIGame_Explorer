@@ -7,7 +7,34 @@
 #
 # Build artifact only — never commit build/ output; ROMs are user-supplied
 # and are not fetched by this script.
+#
+# Packaging (macOS app): set MT32EMU_DEST to the destination dylib path
+# (e.g. MyApp.app/Contents/Frameworks/libmt32emu.dylib) or pass
+# `--dest <path>`; the universal dylib is copied there after the default
+# build/ output is produced. The default (unset) behavior is unchanged.
+# After copying into a signed .app, re-sign the bundle
+# (codesign --force --deep --sign - MyApp.app or with a Developer ID
+# identity); Mt32EmuLibrary.load() finds Contents/Frameworks/ when the
+# app runs, with no install-name or rpath work required.
 set -euo pipefail
+
+DEST="${MT32EMU_DEST:-}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dest)
+      if [ $# -lt 2 ]; then
+        echo "error: --dest requires a path" >&2
+        exit 1
+      fi
+      DEST="$2"
+      shift 2
+      ;;
+    *)
+      echo "error: unknown argument: $1 (usage: build_mt32emu.sh [--dest <path>])" >&2
+      exit 1
+      ;;
+  esac
+done
 
 MUNT_VERSION="2.8.4"
 MUNT_TARBALL_URL="https://github.com/munt/munt/archive/refs/tags/munt_2_8_4.tar.gz"
@@ -89,3 +116,11 @@ rm -f "$BUILD_DIR/libmt32emu.arm64.dylib" "$BUILD_DIR/libmt32emu.x86_64.dylib"
 
 echo "mt32emu dylib: $OUT"
 file "$OUT"
+
+# --- Optional packaging copy (MT32EMU_DEST / --dest) ---
+if [ -n "$DEST" ]; then
+  mkdir -p "$(dirname "$DEST")"
+  cp -f "$OUT" "$DEST"
+  echo "packaging copy: $DEST"
+  file "$DEST"
+fi

@@ -174,11 +174,15 @@ class Sci0SoundParser {
   /// SCI1 multi-track layout. SCI1 bypasses the SCI0 header-length gate and
   /// passes its format through to [SciMidiParser.parse]; a [FormatException]
   /// from the SCI1 parser propagates (callers such as the kernel catch it).
+  /// [sci1TrackType] selects which SCI1 device track to parse (default
+  /// [Sci1TrackType.adLib]); the kernel passes [Sci1TrackType.mt32] when
+  /// the selected device is MT-32.
   static SciParsedSound parseSound(
     Uint8List data, {
     PcmPlaybackMode mode = PcmPlaybackMode.tandy3VoiceNoise,
     int? headerSize,
     SciMidiSoundFormat soundFormat = SciMidiSoundFormat.sci0,
+    int sci1TrackType = Sci1TrackType.adLib,
   }) {
     final isSci1 = soundFormat == SciMidiSoundFormat.sci1MultiTrack;
     // Detect header size: 0x21 for SCI0_LATE, 0x11 for SCI0_EARLY
@@ -201,6 +205,7 @@ class Sci0SoundParser {
       data,
       headerSize: isSci1 ? null : effectiveHeader,
       soundFormat: soundFormat,
+      sci1TrackType: sci1TrackType,
     );
     final tick = track.totalTicks;
     final cues = track.cues

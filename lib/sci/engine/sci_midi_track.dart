@@ -23,6 +23,44 @@ enum SciMidiSoundFormat { sci0, sci1MultiTrack }
 /// Device classes whose play bits are decoded from the header records.
 enum SciMidiDevice { adLib, tandyPcJr, pcSpeaker, mt32 }
 
+/// SCI1 multi-track container track types (ScummVM `getTrackByType`
+/// selectors, from each driver's `getPlayId()` for versions above
+/// SCI0-late; behavioral reference only, no code was transliterated).
+///
+/// Each SCI1 device track is an independent rendition for one output
+/// device; the parser selects exactly one by type. Type 0 is claimed by
+/// both AdLib and FB-01 (both return 0x00 for SCI1); this engine treats
+/// it as the AdLib track. Type 0x07 is the General-MIDI track (selected
+/// when the MT-32 driver is configured with a GM patch); this engine's
+/// MT-32 path always uses the native 0x0C track. Type 0xF0 is the
+/// digital/priority pseudo-track (its single entry carries a priority,
+/// not MIDI descriptors) and is never a selectable device track.
+class Sci1TrackType {
+  static const int adLib = 0x00;
+  static const int gm = 0x07;
+  static const int casio = 0x08;
+  static const int cms = 0x09;
+  static const int mt32 = 0x0C;
+  static const int pcSpeaker = 0x12;
+  static const int pcJr = 0x13;
+  static const int digital = 0xF0;
+
+  /// The late-variant SCI0 play mask for the device behind [trackType],
+  /// used to synthesize channel inits for a selected SCI1 track so the
+  /// existing [SciMidiTrack.channelMaskFor] filtering keeps working.
+  /// Unknown types (including GM and the 0xF0 pseudo-track) select no
+  /// device.
+  static int latePlayMaskForType(int trackType) {
+    return switch (trackType) {
+      adLib => 0x04,
+      mt32 => 0x01,
+      pcSpeaker => 0x20,
+      pcJr => 0x10,
+      _ => 0x00,
+    };
+  }
+}
+
 /// Kinds of events in the SCI0 stream. Note-on with velocity 0 is normalized
 /// to [noteOff] by the parser, matching ScummVM's parser behavior.
 enum SciMidiEventKind {
@@ -355,11 +393,19 @@ class SciMidiTrack {
   /// Defaults to [SciMidiSoundFormat.sci0] so SCI0 call sites are unchanged.
   final SciMidiSoundFormat soundFormat;
 
+  /// For SCI1 multi-track sounds, the device-track type that was
+  /// selected and parsed (see [Sci1TrackType]); null for SCI0, where
+  /// the single stream serves every device. Records which rendition
+  /// this immutable track carries so callers (e.g. the kernel's MT-32
+  /// branch) can tell an AdLib rendition from an MT-32 one.
+  final int? sci1TrackType;
+
   const SciMidiTrack({
     required this.variant,
     required this.headerSize,
     required this.flagsByte,
     this.soundFormat = SciMidiSoundFormat.sci0,
+    this.sci1TrackType,
     required this.hasDigitalSample,
     required this.sampleFlagSetButNoData,
     required this.sample,

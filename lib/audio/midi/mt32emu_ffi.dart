@@ -24,8 +24,9 @@
 //   note upstream does NOT copy the data array — the caller must keep the
 //   bytes alive while the context lives. This session retains a copy of
 //   byte-ROMs until dispose to honor that contract.
-// - Library search path for the packaged app (bundle location, Windows
-//   DLL path) is M3's job; [Mt32EmuLibrary.load] documents the M2 order.
+// - Library search path for the packaged app covers the macOS .app
+//   bundle layout (Contents/Frameworks); the Windows DLL path is still
+//   the bare/Windows-name fallbacks in [Mt32EmuLibrary.load].
 
 import 'dart:ffi';
 import 'dart:io';
@@ -270,16 +271,25 @@ class Mt32EmuBindings {
 
 /// Loads the mt32emu dynamic library.
 ///
-/// Resolution order (M2; packaged-app paths are an M3 follow-up):
+/// Resolution order:
 /// 1. explicit [libraryPath] argument,
 /// 2. `MT32EMU_LIBRARY` environment variable (desktop only — guarded by
 ///    [Platform.isIOS]/Android is not needed; this is a desktop spike and
 ///    `Platform.environment` throws on web, so callers on web should skip),
-/// 3. repo-relative `build/mt32emu/libmt32emu.dylib` (on Windows the
+/// 3. packaged-app locations relative to the executable (macOS .app
+///    bundle layout: `../Frameworks/` first, then `../Resources/`, then
+///    the executable directory itself),
+/// 4. repo-relative `build/mt32emu/libmt32emu.dylib` (on Windows the
 ///    sibling DLL name), relative to BOTH [Directory.current] and the
 ///    directory of [Platform.resolvedExecutable] (both candidates tried),
-/// 4. bare library name (`libmt32emu.dylib` on macOS, `mt32emu.dll` on
+/// 5. bare library name (`libmt32emu.dylib` on macOS, `mt32emu.dll` on
 ///    Windows) via [DynamicLibrary.open] (system search path).
+///
+/// To ship the dylib inside a macOS app, copy the universal build into
+/// `App.app/Contents/Frameworks/libmt32emu.dylib` (see
+/// `tool/build_mt32emu.sh --dest` / `MT32EMU_DEST`); no install-name or
+/// rpath work is needed because the library is opened by absolute path.
+/// The app bundle must be re-signed after adding the dylib.
 ///
 /// Throws [Mt32EmuUnavailableException] carrying every candidate path
 /// tried. Availability checking is the caller's job via this exception
@@ -293,43 +303,73 @@ class Mt32EmuLibrary {
   static String get _buildDylibName =>
       Platform.isWindows ? 'mt32emu.dll' : 'libmt32emu.dylib';
 
-  static Mt32EmuBindings load({String? libraryPath}) {
-    final candidates = <String>[];
-
+  /// The ordered library path candidates tried by [load], as a pure
+  /// function of its inputs (no `Platform`/`File` access), so the
+  /// ordering is unit-testable without touching the filesystem.
+  ///
+  /// [exeDir] is the directory of the running executable
+  /// (`Platform.resolvedExecutable`'s parent), [currentDir] the working
+  /// directory, [libName] the library file name. The bare library name
+  /// (step 5 above) is included as the last entry; [load] passes it to
+  /// [DynamicLibrary.open] for the system search path, like the paths.
+  static List<String> candidatePaths({
+    required String exeDir,
+    required String currentDir,
+    String? libraryPath,
+    String? env,
+    required String libName,
+  }) {
+    final paths = <String>[];
     if (libraryPath != null && libraryPath.isNotEmpty) {
-      candidates.add(libraryPath);
-      try {
-        return Mt32EmuBindings(DynamicLibrary.open(libraryPath));
-      } on ArgumentError catch (e) {
-        throw Mt32EmuUnavailableException(
-          'Failed to load mt32emu from "$libraryPath": $e',
-          candidates: candidates,
-        );
-      }
+      paths.add(libraryPath);
     }
-
-    final env = Platform.environment['MT32EMU_LIBRARY'];
     if (env != null && env.isNotEmpty) {
-      candidates.add('env MT32EMU_LIBRARY=$env');
-      try {
-        return Mt32EmuBindings(DynamicLibrary.open(env));
-      } on ArgumentError catch (e) {
-        throw Mt32EmuUnavailableException(
-          'Failed to load mt32emu from MT32EMU_LIBRARY="$env": $e',
-          candidates: candidates,
-        );
-      }
+      paths.add(env);
     }
+    // Packaged-app locations (macOS .app bundle layout: the executable
+    // lives in Contents/MacOS/). Frameworks is the standard embedding
+    // directory; Resources and the executable directory itself are
+    // harmless fallbacks. These never exist for a dev-repo run, so the
+    // repo-relative candidates below keep today's behavior untouched.
+    paths.add('$exeDir/../Frameworks/$libName');
+    paths.add('$exeDir/../Resources/$libName');
+    paths.add('$exeDir/$libName');
+    // Dev-repo layout.
+    paths.add('$currentDir/build/mt32emu/$libName');
+    paths.add('$exeDir/build/mt32emu/$libName');
+    paths.add('$exeDir/../build/mt32emu/$libName');
+    // System search path.
+    paths.add(libName);
+    return paths;
+  }
 
+  static Mt32EmuBindings load({String? libraryPath}) {
+    final env = Platform.environment['MT32EMU_LIBRARY'];
     final exeDir = File(Platform.resolvedExecutable).parent.path;
-    final repoCandidates = <String>[
-      '${Directory.current.path}/build/mt32emu/$_buildDylibName',
-      '$exeDir/build/mt32emu/$_buildDylibName',
-      '$exeDir/../build/mt32emu/$_buildDylibName',
-    ];
-    for (final candidate in repoCandidates) {
-      candidates.add(candidate);
-      if (File(candidate).existsSync()) {
+    final paths = candidatePaths(
+      exeDir: exeDir,
+      currentDir: Directory.current.path,
+      libraryPath: libraryPath,
+      env: env,
+      libName: _buildDylibName,
+    );
+
+    final candidates = <String>[];
+    for (final candidate in paths) {
+      final isExplicit = libraryPath != null &&
+          libraryPath.isNotEmpty &&
+          candidate == libraryPath;
+      final isEnv = env != null &&
+          env.isNotEmpty &&
+          candidate == env &&
+          !isExplicit;
+      candidates.add(isEnv ? 'env MT32EMU_LIBRARY=$env' : candidate);
+      // Explicit and env candidates are tried even when the file does
+      // not exist (matching the pre-bundling behavior: a typo surfaces
+      // the load error instead of silently falling through); the
+      // discovered locations are tried only when present, with the
+      // bare name last falling back to the system search path.
+      if (isExplicit || isEnv || File(candidate).existsSync() || candidate == _bareName) {
         try {
           return Mt32EmuBindings(DynamicLibrary.open(candidate));
         } on ArgumentError catch (e) {
@@ -341,15 +381,10 @@ class Mt32EmuLibrary {
       }
     }
 
-    candidates.add(_bareName);
-    try {
-      return Mt32EmuBindings(DynamicLibrary.open(_bareName));
-    } on ArgumentError catch (e) {
-      throw Mt32EmuUnavailableException(
-        'mt32emu library not found: $e',
-        candidates: candidates,
-      );
-    }
+    throw Mt32EmuUnavailableException(
+      'mt32emu library not found',
+      candidates: candidates,
+    );
   }
 }
 

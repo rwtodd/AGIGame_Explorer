@@ -363,6 +363,34 @@ void main() {
       expect(d.masterVolume, 15);
     });
 
+    test('CC 0x50 SetReverb: consumed, 127 selects patch default', () {
+      final patch = makePatch(); // default reverb index 3
+      final sink = FakeSink();
+      final d = SciMt32Driver(patch: patch, sink: sink);
+      d.open();
+      sink.clear();
+      expect(d.currentReverbIndex, 3);
+
+      d.handleEvent(cc(15, 0x50, 8));
+      expect(sink.short, isEmpty);
+      expect(sink.sysex, [sciMt32ReverbMessage(patch, 8)!.toBytes()]);
+      expect(d.currentReverbIndex, 8);
+
+      sink.clear();
+      d.handleEvent(cc(15, 0x50, 127));
+      expect(sink.sysex, [sciMt32ReverbMessage(patch, 3)!.toBytes()]);
+      expect(d.currentReverbIndex, 3);
+
+      // Same value again: consumed, no duplicate SysEx.
+      sink.clear();
+      d.handleEvent(cc(15, 0x50, 127));
+      expect(sink.sysex, isEmpty);
+      // Out-of-range index ignored, never thrown into the sequencer.
+      d.handleEvent(cc(15, 0x50, 42));
+      expect(sink.sysex, isEmpty);
+      expect(d.currentReverbIndex, 3);
+    });
+
     test('CC 0x4B (voice mapping) is swallowed', () {
       final sink = FakeSink();
       final d = SciMt32Driver(patch: makePatch(), sink: sink);
