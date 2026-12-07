@@ -577,6 +577,19 @@ final class SciAdLibDriver implements SierraMidiDevice {
         }
       }
     }
+
+    // Load the default patch (13) into every usable voice now, so a
+    // track that never issues a program change still sounds — including
+    // voices only assigned later via dynamic voice mapping (CC 0x4B).
+    // Without this, _voiceOn's "patch unchanged" shortcut skips
+    // _setPatch and the chip keeps its reset (silent) operator state:
+    // every default-patch sound rendered digitally silent (QFG1/87,
+    // KQ1-SCI 62/69/105, Iceman/278, ...).
+    if (_playEnabled) {
+      for (var i = 0; i < voiceCap; i++) {
+        _setPatch(i, _defaultPatch);
+      }
+    }
   }
 
   /// Assigns up to [voices] unmapped physical voices to [channel].
