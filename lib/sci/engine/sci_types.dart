@@ -41,6 +41,10 @@ class SciReg {
   /// Standard null pointer (0000:0000).
   static const SciReg nullReg = SciReg(0, 0);
 
+  /// ScummVM SIGNAL_REG (0000:FFFF): the file/string kernel failure value
+  /// (kFileIO, kFileIOWriteRaw/String, kFileIOSeek under SCI2+).
+  static const SciReg signalReg = SciReg(0, 0xFFFF);
+
   /// Sentinel for uninitialized variables (FFFF:0000).
   static const SciReg uninitialized = SciReg(0xFFFF, 0);
 

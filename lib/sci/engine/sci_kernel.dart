@@ -1,4 +1,5 @@
 import 'dart:collection';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'dart:ui' as ui;
@@ -92,9 +93,126 @@ class SciKernelEntry {
   const SciKernelEntry(this.id, this.name, this.function, {this.isStub = false});
 }
 
+/// Open-file state for the [FileIO] kernel: contents held in memory with
+/// eager write-through (every write flushes to disk immediately) and the
+/// current read/write position shared by both directions.
+class _SciFileHandle {
+  final String path;
+  List<int> data;
+  int position = 0;
+  final bool writable;
+
+  _SciFileHandle({required this.path, required List<int> initial, required this.writable})
+      : data = List<int>.of(initial);
+
+  void flush() {
+    File(path).writeAsBytesSync(data, mode: FileMode.write);
+  }
+}
+
 /// SCI0 Kernel Function Dispatcher.
 class SciKernel {
   final Map<int, SciKernelEntry> _entries = {};
+  final Map<String, SciKernelEntry> _entriesByName = {};
+
+  /// Per-game kernel names from `VOCAB.999`, in kernel-number order.
+  ///
+  /// Kernel numbering is not fixed: it follows the order of names in the
+  /// game's own `VOCAB.999`. Games without the FOpen/FPuts/FGets/FClose
+  /// entries (e.g. quest-for-glory-2, kings-quest-1-sci) number every kernel
+  /// at/above 0x29 four lower than games that have them (e.g. police-quest-2).
+  /// When set, [call] resolves a script's kernel number through this table
+  /// by name; a name the engine does not implement resolves to no entry
+  /// (stub semantics) rather than to whatever unrelated kernel happens to
+  /// sit at that number in the fixed table — misdispatching SCI01 kernels
+  /// such as Palette or ShiftScreen into trig/graph kernels is worse than
+  /// an honest stub. Null means "use the built-in fixed table" (unit tests,
+  /// tooling).
+  List<String>? kernelVocabNames;
+
+  /// Loads kernel names from raw `VOCAB.999` bytes. Supports both Sierra
+  /// encodings: the offset-table format (`u16 count+1`, `u16` offsets,
+  /// `u16`-length-prefixed names, as in police-quest-2) and the sequential
+  /// null-terminated format (as in quest-for-glory-2).
+  void loadKernelVocabNames(Uint8List vocab999Bytes) {
+    kernelVocabNames = parseKernelVocabNames(vocab999Bytes);
+  }
+
+  /// Parses `VOCAB.999` bytes into kernel names in kernel-number order.
+  /// (Header is a raw count, not count-1 like `VOCAB.997`.)
+  static List<String> parseKernelVocabNames(Uint8List bytes) {
+    final names = <String>[];
+    if (bytes.length < 2) return names;
+    final bd = ByteData.sublistView(bytes);
+    // VOCAB.999 stores the raw count (unlike VOCAB.997's count-1):
+    // police-quest-2 has 112 names, header u16 112, offsets from u16[1].
+    final count = bd.getUint16(0, Endian.little);
+    // Offset-table probe: offsets must start right after the table and
+    // be increasing, sizeable, and inside the resource.
+    var offsetTable = false;
+    if (count >= 1 && count <= 2000 && 2 + count * 2 <= bytes.length) {
+      var prev = 2 + count * 2;
+      offsetTable = true;
+      for (var i = 0; i < count; i++) {
+        final off = bd.getUint16(2 + i * 2, Endian.little);
+        if (off < prev || off >= bytes.length - 1) {
+          offsetTable = false;
+          break;
+        }
+        prev = off;
+      }
+    }
+    if (offsetTable) {
+      for (var i = 0; i < count; i++) {
+        final off = bd.getUint16(2 + i * 2, Endian.little);
+        if (off + 2 > bytes.length) {
+          names.add('');
+          continue;
+        }
+        final len = bd.getUint16(off, Endian.little);
+        if (off + 2 + len > bytes.length || len > 64) {
+          names.add('');
+          continue;
+        }
+        names.add(ascii.decode(bytes.sublist(off + 2, off + 2 + len)));
+      }
+      return names;
+    }
+    // Sequential: null-terminated ASCII names, one per kernel.
+    var start = 0;
+    for (var i = 0; i <= bytes.length; i++) {
+      if (i == bytes.length || bytes[i] == 0) {
+        if (i > start) {
+          final end = i;
+          var ok = end - start <= 64;
+          for (var j = start; j < end && ok; j++) {
+            if (bytes[j] < 33 || bytes[j] > 126) ok = false;
+          }
+          if (ok) names.add(ascii.decode(bytes.sublist(start, end)));
+        }
+        start = i + 1;
+      }
+    }
+    // A sequential vocab with no plausible names makes no assertion.
+    if (names.isEmpty || names.first != 'Load') return <String>[];
+    return names;
+  }
+
+  /// Resolves a script's kernel number to its implementation entry.
+  ///
+  /// With a per-game vocab loaded, resolution is by name only: an
+  /// unimplemented name returns null (stub) instead of falling back to
+  /// the numeric fixed-table entry, which in a shifted vocabulary is
+  /// an unrelated kernel. The numeric table is used only when no
+  /// vocab is loaded or the number is beyond it.
+  SciKernelEntry? resolveEntry(int kernelNr) {
+    final names = kernelVocabNames;
+    if (names != null && kernelNr >= 0 && kernelNr < names.length) {
+      return _entriesByName[names[kernelNr]];
+    }
+    return _entries[kernelNr];
+  }
+
   final Random _random = Random();
 
   SciSelectors? _selectors;
@@ -643,6 +761,20 @@ class SciKernel {
     _cursorCache.clear();
     suspendCallk = false;
     pruneCelCache(clearAll: true);
+    // FileIO: writes flush eagerly so dropping handles loses nothing;
+    // flush once more defensively, then reset enumeration.
+    for (final state in _fileHandles.values) {
+      if (state.writable) {
+        try {
+          state.flush();
+        } catch (_) {}
+      }
+    }
+    _fileHandles.clear();
+    _nextFileHandle = 1;
+    _findResults = [];
+    _findIndex = 0;
+    _findBuffer = null;
     onWindowsChanged?.call();
   }
 
@@ -650,11 +782,20 @@ class SciKernel {
     // Method tear-offs of the same method on the same receiver compare
     // equal, so every `_kStub` registration is flagged without touching
     // the ~30 stub call sites.
-    _entries[id] = SciKernelEntry(id, name, func, isStub: func == _kStub);
+    final entry = SciKernelEntry(id, name, func, isStub: func == _kStub);
+    _entries[id] = entry;
+    _entriesByName[name] = entry;
   }
 
   void registerKernel(int id, String name, SciKernelFunc func) {
     _register(id, name, func);
+  }
+
+  /// Registers a name-only alias resolved through per-game VOCAB.999
+  /// names. The alias does not occupy a numeric slot in the fixed table;
+  /// [id] records the canonical fixed-table slot for diagnostics only.
+  void _registerAlias(int id, String name, SciKernelFunc func) {
+    _entriesByName[name] = SciKernelEntry(id, name, func);
   }
 
   bool captureDebugLogs = false;
@@ -674,11 +815,17 @@ class SciKernel {
     0x30, // GameIsRestarting (queries / non-zero only)
   };
 
-  String getKernelName(int id) => _entries[id]?.name ?? 'k_0x${id.toRadixString(16)}';
+  /// Name of the kernel a script's [id] refers to under the active
+  /// per-game `VOCAB.999` table (or the built-in fixed table).
+  String getKernelName(int id) {
+    final names = kernelVocabNames;
+    if (names != null && id >= 0 && id < names.length) return names[id];
+    return _entries[id]?.name ?? 'k_0x${id.toRadixString(16)}';
+  }
 
   /// True when [id] is an unimplemented op: a registered `_kStub` or a
   /// completely unknown id. Unknown ids count as stubs for triage.
-  bool isStubKernel(int id) => _entries[id]?.isStub ?? true;
+  bool isStubKernel(int id) => resolveEntry(id)?.isStub ?? true;
 
   /// Per-op invocation counts for unimplemented kernel ops (stubs and
   /// unknown ids), keyed by kernel id. Populated on every [call]; read it
@@ -734,8 +881,8 @@ class SciKernel {
 
   SciReg call(SciVM vm, int kernelId, int argc, List<SciReg> argv) {
     suspendCallk = false;
-    if (kernelId != 0x46) getTimeStreak = 0;
-    final entry = _entries[kernelId];
+    final entry = resolveEntry(kernelId);
+    if (entry?.name != 'GetTime') getTimeStreak = 0;
     SciReg result;
     if (entry != null) {
       // One map update per *unimplemented* call only; implemented ops pay
@@ -1086,13 +1233,13 @@ class SciKernel {
     _register(0x5F, 'GetMenu', _kGetMenu);
     _register(0x60, 'SetMenu', _kSetMenu);
     _register(0x61, 'GetSaveFiles', _kGetSaveFiles);
-    _register(0x62, 'GetCWD', _kStub);
+    _register(0x62, 'GetCWD', _kGetCWD);
     _register(0x63, 'CheckFreeSpace', _kStub);
     _register(0x64, 'ValidPath', _kStub);
     _register(0x65, 'CoordPri', _kCoordPri);
     _register(0x66, 'StrAt', _kStrAt);
     _register(0x67, 'DeviceInfo', _kStub);
-    _register(0x68, 'GetSaveDir', _kStub);
+    _register(0x68, 'GetSaveDir', _kGetSaveDir);
     _register(0x69, 'CheckSaveGame', _kCheckSaveGame);
     _register(0x6A, 'ShakeScreen', _kStub);
     _register(0x6B, 'FlushResources', _kFlushResources);
@@ -1104,6 +1251,23 @@ class SciKernel {
     _register(0x6F, 'CosDiv', _kCosDiv);
     _register(0x70, 'Graph', _kGraph);
     _register(0x71, 'Joystick', _kStub);
+
+    // Trig name variants across interpreter generations: TimesSin/
+    // TimesCos are the same operations as SinMult/CosMult, while
+    // TimesTan/TimesCot are distinct operations that occupy the
+    // SinDiv/CosDiv numeric slots in PQ2-class vocabularies. Resolve
+    // all four by name so per-game tables can never silently route a
+    // tangent call into a division kernel.
+    _registerAlias(0x6C, 'TimesSin', _kSinMult);
+    _registerAlias(0x6D, 'TimesCos', _kCosMult);
+    _registerAlias(0x6E, 'TimesTan', _kTimesTan);
+    _registerAlias(0x6F, 'TimesCot', _kTimesCot);
+
+    // SCI01 consolidated kernels: no fixed slot in the SCI0 table above,
+    // resolve by name only (Times* pattern). Canonical ids are the SCI01
+    // default-table positions (kernel_tables.h `s_defaultKernelNames`).
+    _registerAlias(0x74, 'FileIO', _kFileIO);
+    _registerAlias(0x79, 'ATan', _kATan);
   }
 
   // --- Default Stub ---
@@ -1161,6 +1325,376 @@ class SciKernel {
       }
     }
     return const SciReg(0, 1);
+  }
+
+  SciReg? _saveDirPtr;
+  SciReg? _cwdPtr;
+
+  /// Open FileIO handles by small-int handle (see [_kFileIO]).
+  final Map<int, _SciFileHandle> _fileHandles = {};
+  int _nextFileHandle = 1;
+
+  /// FindFirst/FindNext enumeration state: sorted matching basenames.
+  List<String> _findResults = [];
+  int _findIndex = 0;
+  SciReg? _findBuffer;
+
+  /// The host path scripts treat as the current working / save directory:
+  /// the game volume directory, or `'.'` when no volume is attached.
+  String _gameDirPath() {
+    final dir = volumeManager?.gameDirectory;
+    return (dir != null && dir.isNotEmpty) ? dir : '.';
+  }
+
+  /// Shared stable-buffer helper for [GetSaveDir]/[GetCWD]: returns the
+  /// cached string pointer when it still holds [path], else allocates.
+  SciReg _stableDirPtr(SciVM vm, SciReg? cached) {
+    final path = _gameDirPath();
+    if (cached != null && vm.segManager.getString(cached) == path) {
+      return cached;
+    }
+    return vm.segManager.allocString(path);
+  }
+
+  /// `GetSaveDir` (0x68): ScummVM returns a pointer to the save-directory
+  /// string held by the segment manager
+  /// (`s->_segMan->getSaveDirPtr()`, `kfile.cpp`). Returning the stub 0
+  /// leaves scripts that poll for a non-empty directory spinning forever
+  /// (observed: QFG2 and KQ1-SCI never leave their boot rooms). The
+  /// pointer is cached so repeated calls share one buffer (ScummVM's
+  /// stable-buffer semantics) and re-allocated if the cached bytes no
+  /// longer match (engine restart).
+  SciReg _kGetSaveDir(SciVM vm, int argc, List<SciReg> argv) {
+    _saveDirPtr = _stableDirPtr(vm, _saveDirPtr);
+    return _saveDirPtr!;
+  }
+
+  /// `GetCWD` (0x62 fixed / name-resolved for SCI01): same stable-buffer
+  /// contract as [_kGetSaveDir] — QFG2/KQ1-SCI poll it at boot and spin
+  /// on the stub 0. ScummVM's kGetCWD writes "/" into a caller buffer;
+  /// this codebase returns a readable pointer (see [_kGetSaveDir]).
+  SciReg _kGetCWD(SciVM vm, int argc, List<SciReg> argv) {
+    _cwdPtr = _stableDirPtr(vm, _cwdPtr);
+    return _cwdPtr!;
+  }
+
+  // --- FileIO (SCI01 consolidated; kfile.cpp kFileIO_* oracle) ---
+  //
+  // Subop ids per `kernel_tables.h` kFileIO_subops (argv[0] is the subop;
+  // handlers below see the remaining argv shifted, exactly like
+  // ScummVM's vm.cpp `argc--; argv++;`). SCI01-era subops 0..10 are
+  // implemented; 11/12 (SCI1.1 Rename/Copy) and 13+ (SCI32) return
+  // SIGNAL_REG. Failure values follow the reference for SCI<2:
+  //   Open       -> handle or SIGNAL_REG (0xFFFF)
+  //   Close      -> vm.acc in all cases (SCI0 semantics: no value)
+  //   ReadRaw    -> bytes read (0 on bad handle / EOF)
+  //   WriteRaw   -> bytes written, else NULL_REG (0)
+  //   Unlink     -> 1/0
+  //   ReadString -> dest pointer, else NULL_REG
+  //   WriteString-> bytes written, else NULL_REG
+  //   Seek       -> 1/0 success bool (SCI<2; position only in SCI2+)
+  //   FindFirst/FindNext/Exists -> 1/0
+  // Handle model: whole-file in-memory image + eager flush per write
+  // (crash-safe; files are DOS-era tiny). Path safety: scripts pass DOS
+  // relative names; the leading "/\\" quirk prefix is stripped (SQ4/QFG4
+  // floppy), absolute paths / separators / ".." are rejected (SIGNAL /
+  // failure value), resolved only inside [volumeManager.gameDirectory].
+
+  bool get _fileGameDirAvailable {
+    final dir = volumeManager?.gameDirectory;
+    return dir != null && dir.isNotEmpty && Directory(dir).existsSync();
+  }
+
+  /// Validates [rawName] and returns the resolved host path inside the
+  /// game directory, or null when the name is unsafe/empty.
+  String? _filePathFor(String rawName) {
+    if (!_fileGameDirAvailable) return null;
+    var name = rawName;
+    if (name.startsWith('/\\')) name = name.substring(2);
+    if (name.isEmpty || name.contains('/') || name.contains('\\') || name.contains('..')) {
+      return null;
+    }
+    final base = volumeManager!.gameDirectory;
+    final sep = base.endsWith('/') || base.endsWith('\\') ? '' : '/';
+    return '$base$sep$name';
+  }
+
+  void _copyToBuffer(SciVM vm, SciReg ptr, List<int> bytes) {
+    for (var i = 0; i < bytes.length; i++) {
+      vm.segManager.writeByte(ptr, i, bytes[i]);
+    }
+  }
+
+  List<int> _bytesFromBuffer(SciVM vm, SciReg ptr, int size) {
+    final out = <int>[];
+    for (var i = 0; i < size; i++) {
+      out.add(vm.segManager.readByte(ptr, i) ?? 0);
+    }
+    return out;
+  }
+
+  SciReg _kFileIO(SciVM vm, int argc, List<SciReg> argv) {
+    if (argc < 1) return SciReg.signalReg;
+    final subop = argv[0].toUint16();
+    final args = argv.sublist(1);
+    switch (subop) {
+      case 0:
+        return _fileOpen(vm, args);
+      case 1:
+        return _fileClose(vm, args);
+      case 2:
+        return _fileReadRaw(vm, args);
+      case 3:
+        return _fileWriteRaw(vm, args);
+      case 4:
+        return _fileUnlink(vm, args);
+      case 5:
+        return _fileReadString(vm, args);
+      case 6:
+        return _fileWriteString(vm, args);
+      case 7:
+        return _fileSeek(vm, args);
+      case 8:
+        return _fileFindFirst(vm, args);
+      case 9:
+        return _fileFindNext(vm, args);
+      case 10:
+        return _fileExists(vm, args);
+      default:
+        return SciReg.signalReg;
+    }
+  }
+
+  SciReg _fileOpen(SciVM vm, List<SciReg> args) {
+    if (args.length < 2) return SciReg.signalReg;
+    final path = _filePathFor(vm.segManager.getString(args[0]));
+    if (path == null) return SciReg.signalReg;
+    final mode = args[1].toUint16(); // 0 OpenOrCreate, 1 OpenOrFail, 2 Create
+    final file = File(path);
+    try {
+      if (mode == 1) {
+        // OpenOrFail
+        if (!file.existsSync()) return SciReg.signalReg;
+        final handle = _nextFileHandle++;
+        _fileHandles[handle] = _SciFileHandle(
+          path: path,
+          initial: file.readAsBytesSync(),
+          writable: false,
+        );
+        return SciReg.fromInt(handle);
+      }
+      if (mode == 2) {
+        // Create: truncate
+        final handle = _nextFileHandle++;
+        final state = _SciFileHandle(path: path, initial: const [], writable: true);
+        state.flush();
+        _fileHandles[handle] = state;
+        return SciReg.fromInt(handle);
+      }
+      if (mode == 0) {
+        // OpenOrCreate: keep existing bytes when present.
+        final initial = file.existsSync() ? file.readAsBytesSync() : <int>[];
+        final handle = _nextFileHandle++;
+        final state = _SciFileHandle(path: path, initial: initial, writable: true);
+        if (!file.existsSync()) state.flush();
+        _fileHandles[handle] = state;
+        return SciReg.fromInt(handle);
+      }
+    } catch (_) {
+      return SciReg.signalReg;
+    }
+    return SciReg.signalReg;
+  }
+
+  SciReg _fileClose(SciVM vm, List<SciReg> args) {
+    if (args.isNotEmpty) {
+      final handle = args[0].toUint16();
+      if (handle != 0xFFFF) {
+        final state = _fileHandles.remove(handle);
+        if (state != null && state.writable) {
+          try {
+            state.flush();
+          } catch (_) {}
+        }
+      }
+    }
+    return vm.acc;
+  }
+
+  SciReg _fileReadRaw(SciVM vm, List<SciReg> args) {
+    if (args.length < 3) return const SciReg.fromInt(0);
+    final state = _fileHandles[args[0].toUint16()];
+    if (state == null) return const SciReg.fromInt(0);
+    final size = args[2].toUint16();
+    final avail = state.data.length - state.position;
+    final count = avail > 0 ? (size < avail ? size : avail) : 0;
+    if (count <= 0) return const SciReg.fromInt(0);
+    _copyToBuffer(vm, args[1], state.data.sublist(state.position, state.position + count));
+    state.position += count;
+    return SciReg.fromInt(count);
+  }
+
+  SciReg _fileWriteRaw(SciVM vm, List<SciReg> args) {
+    if (args.length < 3) return SciReg.nullReg;
+    final state = _fileHandles[args[0].toUint16()];
+    if (state == null || !state.writable) return SciReg.nullReg;
+    final size = args[2].toUint16();
+    final bytes = _bytesFromBuffer(vm, args[1], size);
+    final end = state.position + bytes.length;
+    while (state.data.length < end) {
+      state.data.add(0);
+    }
+    for (var i = 0; i < bytes.length; i++) {
+      state.data[state.position + i] = bytes[i];
+    }
+    state.position = end;
+    try {
+      state.flush();
+    } catch (_) {}
+    return SciReg.fromInt(bytes.length);
+  }
+
+  SciReg _fileUnlink(SciVM vm, List<SciReg> args) {
+    if (args.isEmpty) return const SciReg.fromInt(0);
+    final path = _filePathFor(vm.segManager.getString(args[0]));
+    if (path == null) return const SciReg.fromInt(0);
+    try {
+      final file = File(path);
+      if (file.existsSync()) {
+        file.deleteSync();
+        return const SciReg.fromInt(1);
+      }
+    } catch (_) {}
+    return const SciReg.fromInt(0);
+  }
+
+  SciReg _fileReadString(SciVM vm, List<SciReg> args) {
+    // Signature "rii": dest, maxsize, handle. fgets-style: up to
+    // maxsize-1 bytes, stops after a newline (kept), NUL-terminates.
+    if (args.length < 3) return SciReg.nullReg;
+    final dest = args[0];
+    final maxsize = args[1].toUint16();
+    final state = _fileHandles[args[2].toUint16()];
+    if (state == null || maxsize <= 1) return SciReg.nullReg;
+    final limit = maxsize - 1;
+    final out = <int>[];
+    while (out.length < limit && state.position < state.data.length) {
+      final b = state.data[state.position];
+      out.add(b);
+      state.position++;
+      if (b == 0x0A) break;
+    }
+    if (out.isEmpty) return SciReg.nullReg;
+    _copyToBuffer(vm, dest, [...out, 0]);
+    return dest;
+  }
+
+  SciReg _fileWriteString(SciVM vm, List<SciReg> args) {
+    // Signature "ir": handle, string. Writes the string bytes as-is.
+    if (args.length < 2) return SciReg.nullReg;
+    final state = _fileHandles[args[0].toUint16()];
+    if (state == null || !state.writable) return SciReg.nullReg;
+    final text = vm.segManager.getString(args[1]);
+    final bytes = text.codeUnits;
+    final end = state.position + bytes.length;
+    while (state.data.length < end) {
+      state.data.add(0);
+    }
+    for (var i = 0; i < bytes.length; i++) {
+      state.data[state.position + i] = bytes[i];
+    }
+    state.position = end;
+    try {
+      state.flush();
+    } catch (_) {}
+    return SciReg.fromInt(bytes.length);
+  }
+
+  SciReg _fileSeek(SciVM vm, List<SciReg> args) {
+    if (args.length < 3) return SciReg.signalReg;
+    final state = _fileHandles[args[0].toUint16()];
+    if (state == null) return SciReg.signalReg;
+    final offset = args[1].toSint16();
+    final whence = args[2].toUint16(); // 0 begin, 1 current, 2 end
+    int target;
+    if (whence == 0) {
+      target = offset;
+    } else if (whence == 1) {
+      target = state.position + offset;
+    } else if (whence == 2) {
+      target = state.data.length + offset;
+    } else {
+      return const SciReg.fromInt(0);
+    }
+    if (target < 0) target = 0;
+    state.position = target;
+    return const SciReg.fromInt(1);
+  }
+
+  bool _dosWildcardMatch(String pattern, String name) {
+    var pat = pattern;
+    // Reference: "*.*" enumerates everything.
+    if (pat == '*.*') pat = '*';
+    final buf = StringBuffer()..write('^');
+    for (final ch in pat.split('')) {
+      if (ch == '*') {
+        buf.write('.*');
+      } else if (ch == '?') {
+        buf.write('.');
+      } else {
+        buf.write(RegExp.escape(ch));
+      }
+    }
+    buf.write(r'$');
+    return RegExp(buf.toString(), caseSensitive: false).hasMatch(name);
+  }
+
+  SciReg _fileFindFirst(SciVM vm, List<SciReg> args) {
+    // Signature "rri": mask, buffer, attr. Writes the matched basename
+    // (NUL-terminated) into buffer; FindNext continues the enumeration.
+    _findResults = [];
+    _findIndex = 0;
+    _findBuffer = args.length > 1 ? args[1] : null;
+    if (args.isEmpty || !_fileGameDirAvailable) return const SciReg.fromInt(0);
+    final mask = vm.segManager.getString(args[0]);
+    try {
+      final entries = Directory(volumeManager!.gameDirectory)
+          .listSync()
+          .whereType<File>()
+          .map((f) => f.uri.pathSegments.last)
+          .where((n) => _dosWildcardMatch(mask, n))
+          .toList()
+        ..sort();
+      _findResults = entries;
+    } catch (_) {
+      _findResults = [];
+    }
+    if (_findResults.isEmpty) return const SciReg.fromInt(0);
+    _findIndex = 1;
+    final buf = _findBuffer;
+    if (buf != null && buf.isPointer) {
+      vm.segManager.writeString(buf, _findResults.first);
+    }
+    return const SciReg.fromInt(1);
+  }
+
+  SciReg _fileFindNext(SciVM vm, List<SciReg> args) {
+    // Signature "r": buffer (optional here — reference keeps the
+    // FindFirst buffer). Writes the next match, else 0.
+    final buf = args.isNotEmpty ? args[0] : _findBuffer;
+    if (_findIndex >= _findResults.length) return const SciReg.fromInt(0);
+    final name = _findResults[_findIndex++];
+    if (buf != null && buf.isPointer) {
+      vm.segManager.writeString(buf, name);
+    }
+    return const SciReg.fromInt(1);
+  }
+
+  SciReg _fileExists(SciVM vm, List<SciReg> args) {
+    if (args.isEmpty) return const SciReg.fromInt(0);
+    final path = _filePathFor(vm.segManager.getString(args[0]));
+    if (path == null) return const SciReg.fromInt(0);
+    return SciReg.fromInt(File(path).existsSync() ? 1 : 0);
   }
 
   SciReg _kGetSaveFiles(SciVM vm, int argc, List<SciReg> argv) {
@@ -3065,9 +3599,28 @@ class SciKernel {
     _writeSoundReg(vm, obj, 'nodePtr', obj);
 
     // Audio output via soundPlayer
-    if (soundPlayer != null && slot.parsedSound != null) {
+    if (slot.parsedSound == null) {
+      _noteUnparsedSlot(slot);
+    } else if (soundPlayer != null) {
       _activePlayingObj = obj;
       _startSlotAudio(slot);
+    }
+  }
+
+  /// Records the selected-device fallback reason for a playing slot
+  /// whose sound could not be parsed (e.g. an SCI1 resource with only
+  /// an MT-32 rendition under an FM device, or a missing resource).
+  /// Without this the slot would claim to play while producing
+  /// nothing, with no diagnostic (QFG2 sound 700 is the real-world
+  /// instance of the MT-32-only case).
+  void _noteUnparsedSlot(SciSoundSlot slot) {
+    if (_soundMuted) return;
+    if (_fmDevice) {
+      _adLibFallbackReason =
+          'Sound ${slot.resourceId} could not be parsed for FM playback';
+    } else if (sciMusicDevice == SciMusicDevice.mt32) {
+      _mt32FallbackReason =
+          'Sound ${slot.resourceId} could not be parsed for MT-32 playback';
     }
   }
 
@@ -3108,7 +3661,10 @@ class SciKernel {
     final player = soundPlayer;
     if (player == null) return;
     final parsed = slot.parsedSound;
-    if (parsed == null) return;
+    if (parsed == null) {
+      _noteUnparsedSlot(slot);
+      return;
+    }
     final track = parsed.track;
     final sample = track?.sample;
     if (!_soundMuted &&
@@ -3180,20 +3736,25 @@ class SciKernel {
     } else if (_fmDevice && !_soundMuted && track == null) {
       _adLibFallbackReason = 'Parsed sound has no lossless track for AdLib playback';
     }
-    // MT-32 branch (M3): SCI0 tracks render through the shared Munt
-    // session. Branch order (preserved): the Stage-8 sample branch
-    // above runs FIRST and its condition already excludes mt32 for
-    // mixed sounds, so a sample-only sound under mt32 still plays its
-    // sample here. The device never routes through _fmDevice (so
-    // polyphony reports like legacy), and any null patch/synth falls
-    // through to legacy with the reason already stored by the
-    // ensure* calls.
+    // MT-32 branch (M3): SCI0 tracks and SCI1 type-0x0C tracks render
+    // through the shared Munt session. Branch order (preserved): the
+    // Stage-8 sample branch above runs FIRST and its condition already
+    // excludes mt32 for mixed sounds, so a sample-only sound under mt32
+    // still plays its sample here. The device never routes through
+    // _fmDevice (so polyphony reports like legacy), and any null
+    // patch/synth falls through to legacy with the reason already stored
+    // by the ensure* calls. SCI1 tracks parsed under another device
+    // (device switching is next-sound only) keep their rendition and
+    // fall back with an honest reason; sounds loaded under mt32 carry
+    // the 0x0C rendition (see [_loadSound]).
     if (sciMusicDevice == SciMusicDevice.mt32 && !_soundMuted) {
       if (track == null) {
         _mt32FallbackReason =
             'Parsed sound has no lossless track for MT-32 playback';
-      } else if (track.soundFormat != SciMidiSoundFormat.sci0) {
-        _mt32FallbackReason = 'SCI1 MT-32 tracks not yet supported';
+      } else if (track.soundFormat != SciMidiSoundFormat.sci0 &&
+          track.sci1TrackType != Sci1TrackType.mt32) {
+        _mt32FallbackReason =
+            'SCI1 MT-32 track (type 0x0C) not present in this sound';
       } else {
         final patch = _ensureMt32Patch();
         final session =
@@ -3255,22 +3816,42 @@ class SciKernel {
     if (vol == null || vol.resourceMap.find(SciResourceType.sound, number) == null) {
       return null;
     }
+    final isSci1 = vol.usesPostSci01Compression;
+    // SCI1 renditions are device-specific: MT-32-selected sounds
+    // load their native 0x0C track; every other device keeps the
+    // historical AdLib (type-0) rendition. Device switching is
+    // next-sound only, so the device in effect at load time is the
+    // one the slot will play under.
+    final trackType = sciMusicDevice == SciMusicDevice.mt32
+        ? Sci1TrackType.mt32
+        : Sci1TrackType.adLib;
+    SciParsedSound parseAs(int type) => Sci0SoundParser.parseSound(
+          vol.getResource(SciResourceType.sound, number),
+          mode: soundMode,
+          headerSize: isSci1
+              ? null
+              : (vol.isEarlySci0
+                  ? Sci0SoundParser.headerEarly
+                  : Sci0SoundParser.headerLate),
+          soundFormat: isSci1
+              ? SciMidiSoundFormat.sci1MultiTrack
+              : SciMidiSoundFormat.sci0,
+          sci1TrackType: type,
+        );
     try {
-      final bytes = vol.getResource(SciResourceType.sound, number);
-      final isSci1 = vol.usesPostSci01Compression;
-      return Sci0SoundParser.parseSound(
-        bytes,
-        mode: soundMode,
-        headerSize: isSci1
-            ? null
-            : (vol.isEarlySci0
-                ? Sci0SoundParser.headerEarly
-                : Sci0SoundParser.headerLate),
-        soundFormat: isSci1
-            ? SciMidiSoundFormat.sci1MultiTrack
-            : SciMidiSoundFormat.sci0,
-      );
+      return parseAs(trackType);
     } catch (_) {
+      // No MT-32 rendition in this SCI1 resource: retry the AdLib
+      // rendition so the legacy fallback in _startSlotAudio still has
+      // a playable sound instead of silence. The kernel then records
+      // the "type 0x0C not present" reason for the MT-32 branch.
+      if (isSci1 && trackType == Sci1TrackType.mt32) {
+        try {
+          return parseAs(Sci1TrackType.adLib);
+        } catch (_) {
+          return null;
+        }
+      }
       return null;
     }
   }
@@ -4010,5 +4591,43 @@ class SciKernel {
     final c = cos(angle * pi / 180);
     if (c.abs() < 0.0001) return const SciReg.fromInt(0);
     return SciReg.fromInt((val / c).round());
+  }
+
+  /// TimesTan: `-(tan(angle - 90°) * scale)`, truncated toward zero
+  /// (the reference errors at the asymptote; we return 0 like the
+  /// division kernels above instead of aborting the script).
+  SciReg _kTimesTan(SciVM vm, int argc, List<SciReg> argv) {
+    if (argc < 1) return const SciReg.fromInt(0);
+    final param = argv[0].toSint16() - 90;
+    final scale = argc > 1 ? argv[1].toSint16() : 1;
+    if (param % 90 == 0) return const SciReg.fromInt(0);
+    return SciReg.fromInt((-(tan(param * pi / 180) * scale)).toInt());
+  }
+
+  /// TimesCot: `tan(angle°) * scale`, truncated toward zero (the
+  /// scripts pre-transform the angle; the name is historical).
+  SciReg _kTimesCot(SciVM vm, int argc, List<SciReg> argv) {
+    if (argc < 1) return const SciReg.fromInt(0);
+    final param = argv[0].toSint16();
+    final scale = argc > 1 ? argv[1].toSint16() : 1;
+    if (param % 90 == 0) return const SciReg.fromInt(0);
+    return SciReg.fromInt((tan(param * pi / 180) * scale).toInt());
+  }
+
+  /// `ATan` (SCI01 0x79, name-only): arctangent of the rise/run ratio in
+  /// degrees, truncated toward zero (C cast semantics, like TimesTan).
+  /// ScummVM leaves this kernel a MAP_DUMMY ("never called?"), so the
+  /// convention is inferred: `ATan(y, x)` = `atan(y / x)` in degrees,
+  /// `atan2(y, x)` argument order. `x == 0` yields ±90 by the sign of
+  /// `y` (0 when both are zero).
+  SciReg _kATan(SciVM vm, int argc, List<SciReg> argv) {
+    if (argc < 2) return const SciReg.fromInt(0);
+    final y = argv[0].toSint16();
+    final x = argv[1].toSint16();
+    if (x == 0) {
+      if (y == 0) return const SciReg.fromInt(0);
+      return SciReg.fromInt(y > 0 ? 90 : -90);
+    }
+    return SciReg.fromInt((atan(y / x) * 180 / pi).toInt());
   }
 }

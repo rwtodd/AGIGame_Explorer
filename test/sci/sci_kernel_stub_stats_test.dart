@@ -33,9 +33,12 @@ void main() {
       vm = SciVM(segManager: seg, kernel: kernel, selectors: selectors);
     });
 
+    // 0x63 (CheckFreeSpace) stands in as the stub example; 0x62 (GetCWD)
+    // is implemented and must no longer be a stub.
     test('stub flags mark _kStub ops but not implemented ones', () {
       expect(kernel.isStubKernel(0x57), isTrue, reason: 'SetDebug');
-      expect(kernel.isStubKernel(0x62), isTrue, reason: 'GetCWD');
+      expect(kernel.isStubKernel(0x63), isTrue, reason: 'CheckFreeSpace');
+      expect(kernel.isStubKernel(0x62), isFalse, reason: 'GetCWD implemented');
       expect(kernel.isStubKernel(0x08), isFalse, reason: 'DrawPic');
       expect(kernel.isStubKernel(0x03), isFalse, reason: 'DisposeScript');
       expect(kernel.isStubKernel(0x6B), isFalse, reason: 'FlushResources');
@@ -45,11 +48,11 @@ void main() {
     test('stub and unknown calls are counted; ranking and reset work', () {
       kernel.call(vm, 0x57, 0, []);
       kernel.call(vm, 0x57, 0, []);
-      kernel.call(vm, 0x62, 0, []);
+      kernel.call(vm, 0x63, 0, []);
       kernel.call(vm, 0xFF, 0, []);
 
       expect(kernel.stubHitCounts[0x57], 2);
-      expect(kernel.stubHitCounts[0x62], 1);
+      expect(kernel.stubHitCounts[0x63], 1);
       expect(kernel.stubHitCounts[0xFF], 1);
       expect(kernel.stubHitTotal, 4);
 
@@ -66,17 +69,17 @@ void main() {
 
     test('topStubHits memoizes sorted result and recalculates only when stats change', () {
       kernel.call(vm, 0x57, 0, []);
-      kernel.call(vm, 0x62, 0, []);
+      kernel.call(vm, 0x63, 0, []);
 
       final first = kernel.topStubHits();
       final second = kernel.topStubHits();
       expect(identical(first, second), isTrue);
 
       // Invalidate memoization by triggering another stub call
-      kernel.call(vm, 0x62, 0, []);
+      kernel.call(vm, 0x63, 0, []);
       final third = kernel.topStubHits();
       expect(identical(first, third), isFalse);
-      expect(third.first.id, 0x62);
+      expect(third.first.id, 0x63);
       expect(third.first.hits, 2);
     });
 

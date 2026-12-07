@@ -570,6 +570,13 @@ class SciGameStateSnapshot {
     final vocab997Bytes = engine.volumeManager.getResource(SciResourceType.vocab, 997);
     engine.selectors.loadVocab997(vocab997Bytes, isEarlySci0: engine.volumeManager.isEarlySci0);
 
+    final vocab999Entry = engine.volumeManager.resourceMap.findById(const SciResourceId(SciResourceType.vocab, 999));
+    if (vocab999Entry != null) {
+      try {
+        engine.kernel.loadKernelVocabNames(engine.volumeManager.getResource(SciResourceType.vocab, 999));
+      } catch (_) {}
+    }
+
     final vocab0Entry = engine.volumeManager.resourceMap.findById(const SciResourceId(SciResourceType.vocab, 0));
     if (vocab0Entry != null) {
       final vocab0Bytes = engine.volumeManager.getResource(SciResourceType.vocab, 0);

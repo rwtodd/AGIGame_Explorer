@@ -412,6 +412,17 @@ class SciGameEngine extends ChangeNotifier implements SierraGameSession {
     final vocab997Bytes = volumeManager.getResource(SciResourceType.vocab, 997);
     selectors.loadVocab997(vocab997Bytes, isEarlySci0: volumeManager.isEarlySci0);
 
+    // Kernel numbering is per-game (`VOCAB.999`): games without the FOpen
+    // family number kernels at/above 0x29 four lower than the built-in
+    // fixed table. Loading it lets the kernel resolve by name (missing
+    // vocab simply keeps the fixed table).
+    final vocab999Entry = volumeManager.resourceMap.findById(const SciResourceId(SciResourceType.vocab, 999));
+    if (vocab999Entry != null) {
+      try {
+        kernel.loadKernelVocabNames(volumeManager.getResource(SciResourceType.vocab, 999));
+      } catch (_) {}
+    }
+
     final vocab0Entry = volumeManager.resourceMap.findById(const SciResourceId(SciResourceType.vocab, 0));
     if (vocab0Entry != null) {
       final vocab0Bytes = volumeManager.getResource(SciResourceType.vocab, 0);
