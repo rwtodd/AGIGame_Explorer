@@ -95,7 +95,7 @@ class _CursorBrowserScreenState extends ConsumerState<CursorBrowserScreen> {
 
     try {
       final raw = vm.getResource(SciResourceType.cursor, cursorNum);
-      final cursor = SciCursorParser.parse(raw, cursorNumber: cursorNum);
+      final cursor = SciCursorParser.parse(raw, cursorNumber: cursorNum, isSci0: !vm.usesPostSci01Compression);
 
       setState(() {
         _currentCursor = cursor;
@@ -424,7 +424,7 @@ class _CursorBrowserScreenState extends ConsumerState<CursorBrowserScreen> {
     if (vm == null) return const SizedBox.shrink();
     try {
       final raw = vm.getResource(SciResourceType.cursor, cursorNum);
-      final cursor = SciCursorParser.parse(raw, cursorNumber: cursorNum);
+      final cursor = SciCursorParser.parse(raw, cursorNumber: cursorNum, isSci0: !vm.usesPostSci01Compression);
       return CustomPaint(
         size: const Size(32, 32),
         painter: _CursorPainter(

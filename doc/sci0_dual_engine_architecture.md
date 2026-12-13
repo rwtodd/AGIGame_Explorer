@@ -186,7 +186,7 @@ Each remaining stage independently reviewable; AGI tests green throughout. SCI-o
 | 14 | VOCAB.900 GNF Said matcher | Planned. | Port ScummVM `parser/grammar.cpp` + `parser/said.cpp`. Heuristic matcher stays until this lands. |
 | 15 | FileIO, save/load, inventory | Planned. | FOpen/FGets, kSaveGame/kRestoreGame, `gInventory showSelf:`. |
 | 16 | SCI0 audio (Tandy + OPL3) | Planned. | Hearable `kDoSound`: sequencer into existing PCM sinks. |
-| 17 | QFG2 SCI1-EGA | Planned. | LZW1 volumes, `paletteOffset` 8×16, QFG2 boot. After PQ2 is a game. |
+| 17 | QFG2 SCI1-EGA | **Boots to interactive title** (diagnostic 2026-12: decompress sweep 968/968, VOCAB.900 SCI1 parser words, pics 2→3→765 with cast sprites, only Joystick stub hit). | LZW1 volumes, `paletteOffset` 8×16, SCI1 multi-track sound all landed. Leftovers: walkable-room proof (needs character-creation input scripting), `Palette` kernel + pic `paletteNo` wiring. |
 | 18 | Roland MT-32 via Munt | Planned. | Native asset + user ROMs. Last audio tier. |
 | 19 | Second SCI0 title (LSL2) | Planned. | Portability check: not room 99, not PQ2 script numbers. |
 | 20 | Workbench & debug depth | Planned. | Overlay cache/`==`, script send from inspector, Graph debug, `|c`/`|f` if still open. |

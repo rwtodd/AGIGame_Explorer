@@ -432,12 +432,26 @@ class SciGameEngine extends ChangeNotifier implements SierraGameSession {
       } catch (_) {}
     }
 
+    // Parser words: VOCAB.000 (SCI0 format), else VOCAB.900 in its
+    // SCI1 format on games with no vocab.0 (e.g. QFG2). Preferring 0
+    // keeps SCI0 games — where 900 is grammar data — unaffected.
     final vocab0Entry = volumeManager.resourceMap.findById(const SciResourceId(SciResourceType.vocab, 0));
     if (vocab0Entry != null) {
-      final vocab0Bytes = volumeManager.getResource(SciResourceType.vocab, 0);
-      final vocab = SciVocab();
-      vocab.loadVocab000(vocab0Bytes);
-      kernel.vocab = vocab;
+      try {
+        final vocab = SciVocab()
+          ..loadVocab000(volumeManager.getResource(SciResourceType.vocab, 0));
+        kernel.vocab = vocab;
+      } catch (_) {}
+    } else {
+      final vocab900Words = volumeManager.resourceMap
+          .findById(const SciResourceId(SciResourceType.vocab, 900));
+      if (vocab900Words != null) {
+        try {
+          final vocab = SciVocab()
+            ..loadVocab900(volumeManager.getResource(SciResourceType.vocab, 900));
+          if (!vocab.isEmpty) kernel.vocab = vocab;
+        } catch (_) {}
+      }
     }
     final vocab900Entry = volumeManager.resourceMap.findById(const SciResourceId(SciResourceType.vocab, 900));
     if (vocab900Entry != null) {

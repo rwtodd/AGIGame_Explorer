@@ -1222,7 +1222,18 @@ class SciKernel {
     // default-table positions (kernel_tables.h `s_defaultKernelNames`).
     _registerAlias(0x74, 'FileIO', _kFileIO);
     _registerAlias(0x79, 'ATan', _kATan);
+    // Lock needs the numeric slot, not just a name alias: QFG2's
+    // VOCAB.999 ends at ATan (0x79) yet its scripts call 0x7A,
+    // which resolveEntry can only reach via the fixed table.
+    // (Games whose 999 names index 0x7A still resolve by name.)
+    _register(0x7A, 'Lock', _kLock);
   }
+
+  /// `Lock(type, number, lockFlag)`: pins a resource against
+  /// eviction. Our volumes never evict underneath the VM, so this
+  /// is a no-op that, like upstream, leaves the accumulator
+  /// unchanged.
+  SciReg _kLock(SciVM vm, int argc, List<SciReg> argv) => vm.acc;
 
   // --- Default Stub ---
   SciReg _kStub(SciVM vm, int argc, List<SciReg> argv) => const SciReg.fromInt(0);
@@ -1271,14 +1282,16 @@ class SciKernel {
   }
 
   SciReg _kCheckSaveGame(SciVM vm, int argc, List<SciReg> argv) {
-    if (argc >= 2) {
+    if (argc >= 2 && onCheckSaveGameSync != null) {
       final virtualId = argv[1].toSint16();
       final slot = (virtualId >= 100) ? (virtualId - 100) : virtualId;
-      if (onCheckSaveGameSync != null) {
-        return onCheckSaveGameSync!(slot) ? const SciReg(0, 1) : SciReg.nullReg;
-      }
+      return onCheckSaveGameSync!(slot) ? const SciReg(0, 1) : SciReg.nullReg;
     }
-    return const SciReg(0, 1);
+    // No save provider wired: the only safe answer is "no save".
+    // (Previously defaulted to true, which made save-catalog
+    // enumeration in bare-kernel contexts — e.g. QFG2's title flow —
+    // build a 65k-entry list probing slots that all "exist".)
+    return SciReg.nullReg;
   }
 
   SciReg? _saveDirPtr;
@@ -2971,7 +2984,14 @@ class SciKernel {
     if (volumeManager == null) return null;
     try {
       final bytes = volumeManager!.getResource(SciResourceType.cursor, id);
-      final c = SciCursorParser.parse(bytes, cursorNumber: id, isSci0: true);
+      // SCI1 cursors store an explicit hotspot; SCI0/01 use the
+      // centered flag. Uses the same post-SCI01 proxy as sound
+      // parsing (see _loadSound).
+      final c = SciCursorParser.parse(
+        bytes,
+        cursorNumber: id,
+        isSci0: !volumeManager!.usesPostSci01Compression,
+      );
       _cursorCache[id] = c;
       return c;
     } catch (_) {

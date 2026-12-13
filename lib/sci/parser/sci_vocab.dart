@@ -93,6 +93,66 @@ class SciVocab {
     }
   }
 
+  /// Loads the SCI1 parser word list (VOCAB.900), whose format
+  /// differs from VOCAB.000: a 255-entry 16-bit offset table
+  /// (510 bytes, ignored), then per entry a prefix-reuse count
+  /// byte, a NUL-terminated plain string completing the word, and
+  /// the same 3-byte class/group encoding as VOCAB.000.
+  /// (ScummVM `Vocabulary::loadParserWords`, kVocabularySCI1.)
+  void loadVocab900(Uint8List bytes) {
+    _wordsByText.clear();
+    _wordsByGroup.clear();
+    _synonyms.clear();
+
+    const headerBytes = 255 * 2;
+    if (bytes.length < headerBytes) return;
+
+    var seeker = headerBytes;
+    var currentWord = '';
+
+    while (seeker < bytes.length) {
+      final prefixLen = bytes[seeker++];
+      final chars = <int>[];
+      var terminated = false;
+      while (seeker < bytes.length) {
+        final c = bytes[seeker++];
+        if (c == 0) {
+          terminated = true;
+          break;
+        }
+        chars.add(c);
+      }
+      if (!terminated) {
+        // Truncated final entry: vocabulary not usable.
+        _wordsByText.clear();
+        _wordsByGroup.clear();
+        return;
+      }
+
+      final prefix =
+          currentWord.substring(0, prefixLen.clamp(0, currentWord.length));
+      currentWord = prefix + String.fromCharCodes(chars);
+
+      if (seeker + 3 > bytes.length) break;
+
+      final b0 = bytes[seeker++];
+      final b1 = bytes[seeker++];
+      final b2 = bytes[seeker++];
+
+      final wordClass = (b0 << 4) | ((b1 & 0xF0) >> 4);
+      final wordGroup = b2 | ((b1 & 0x0F) << 8);
+
+      final entry = SciVocabWord(
+        text: currentWord,
+        wordClass: wordClass,
+        group: wordGroup,
+      );
+
+      _wordsByText.putIfAbsent(currentWord, () => []).add(entry);
+      _wordsByGroup.putIfAbsent(wordGroup, () => []).add(entry);
+    }
+  }
+
   /// Sets a synonym mapping: [replaceantGroup] is replaced by [replacementGroup].
   void setSynonym(int replaceantGroup, int replacementGroup) {
     _synonyms[replaceantGroup] = replacementGroup;

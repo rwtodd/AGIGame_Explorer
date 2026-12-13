@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_agigame/sci/loader/resource_type.dart';
 import 'package:flutter_agigame/sci/loader/volume.dart';
@@ -52,6 +53,55 @@ void main() {
       // Synonyms
       vocab.setSynonym(999, lookGroup);
       expect(vocab.resolveGroup(999), lookGroup);
+    });
+  });
+
+  group('SciVocab & VOCAB.900 (SCI1 format)', () {
+    // Entry tail encoding shared with VOCAB.000: class is split
+    // across b0/high-nibble(b1), group across b2/low-nibble(b1).
+    List<int> tail(int wordClass, int group) => [
+          (wordClass >> 4) & 0xFF,
+          ((wordClass & 0xF) << 4) | ((group >> 8) & 0xF),
+          group & 0xFF,
+        ];
+
+    test('parses prefix-reused NUL-terminated entries after 510-byte header',
+        () {
+      final bytes = Uint8List.fromList([
+        ...List.filled(255 * 2, 0),
+        // "look" (prefix 0), class 0x080, group 42
+        0, ...'look'.codeUnits, 0, ...tail(0x080, 42),
+        // "lock" reuses prefix "lo", class 0x002, group 43
+        2, ...'ck'.codeUnits, 0, ...tail(0x002, 43),
+        // "examine" shares group 42 with "look"
+        0, ...'examine'.codeUnits, 0, ...tail(0x080, 42),
+      ]);
+      final vocab = SciVocab()..loadVocab900(bytes);
+
+      expect(vocab.wordCount, 3);
+      expect(vocab.lookup('look')!.first.group, 42);
+      expect(vocab.lookup('look')!.first.wordClass, 0x080);
+      expect(vocab.lookup('lock')!.first.group, 43);
+      expect(vocab.lookup('examine')!.first.group, 42);
+      expect(vocab.getWordGroupText(42), 'look');
+    });
+
+    test('loads VOCAB.900 from Quest for Glory 2 and resolves words', () {
+      final qfg2Dir = Directory('reference_games/quest-for-glory-2');
+      if (!qfg2Dir.existsSync()) {
+        markTestSkipped('QFG2 reference game missing');
+        return;
+      }
+
+      final volMgr = SciVolumeManager.fromDirectory(qfg2Dir.path);
+      // QFG2 has no VOCAB.000; words are in VOCAB.900 (SCI1 format).
+      expect(volMgr.resourceMap.contains(SciResourceType.vocab, 0), isFalse);
+      final vocab = SciVocab()
+        ..loadVocab900(volMgr.getResource(SciResourceType.vocab, 900));
+
+      expect(vocab.wordCount, greaterThan(1000));
+      expect(vocab.lookup('look'), isNotNull);
+      expect(vocab.lookup('take'), isNotNull);
     });
   });
 }
