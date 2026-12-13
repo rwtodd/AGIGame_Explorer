@@ -17,13 +17,25 @@
 // Pure-Dart port of BReverbModel.h and BReverbModel.cpp from munt
 // libmt32emu 2.8.4.
 //
-// Integer path only: upstream instantiates BReverbModelImpl<IntSample>
-// for RendererType_BIT16S and BReverbModelImpl<FloatSample> for
-// RendererType_FLOAT. This port drops the rendererType parameter from
-// createBReverbModel(mode, mt32CompatibleModel) and implements only
-// the IntSample variant, because the host app pins the BIT16S
-// renderer. Upstream's mismatched-renderer process overloads (which
-// return false) therefore have no counterpart here.
+// Upstream instantiates BReverbModelImpl<IntSample> for
+// RendererType_BIT16S and BReverbModelImpl<FloatSample> for
+// RendererType_FLOAT. This port drops the rendererType parameter:
+// createBReverbModel(mode, mt32CompatibleModel) returns the IntSample
+// implementation and createBReverbModelFloat(mode,
+// mt32CompatibleModel) returns the FloatSample implementation. The
+// mismatched-renderer overloads mirror upstream: calling process()
+// on a float model or processFloat() on an int model returns false.
+//
+// FLOAT SEMANTICS: upstream computes in C++ float (binary32); Dart
+// computes in double (binary64). No per-operation rounding to
+// binary32 is applied, so results may differ from upstream float in
+// the last bits; tests are tolerance-based (0.05 absolute on the
+// golden impulse windows). Internal float ring buffers are
+// Float64List; caller buffers are Float32List views treated as
+// 0-based (callers pass sublistView), with samples in Int16 scale
+// exactly as upstream FloatSample (which may exceed the Int16 range:
+// upstream Synth::clipSampleEx(float) is the identity, and this port
+// mirrors that - no clamping on the float path).
 //
 // MT32EMU_BOSS_REVERB_PRECISE_MODE is 0 in the reference build
 // (internals.h), so the non-precise branches are transliterated:
@@ -42,24 +54,34 @@ import 'dart:typed_data';
 
 import 'enumerations.dart';
 
-/// Port of upstream `BReverbModel` (BReverbModel.h), integer path only.
+/// Port of upstream `BReverbModel` (BReverbModel.h).
 ///
-/// The [BReverbModel.process] lists are 0-based views: callers pass
-/// sublist views (e.g. via `Int16List.sublistView(buffer,
-/// offsetInSamples)`, whose start is an element index) starting at
-/// the first frame to process, and the first `numSamples` entries of
-/// each list are read/written, mirroring upstream's raw pointers
-/// plus a frame count.
+/// The [BReverbModel.process] and [BReverbModel.processFloat] lists
+/// are 0-based views: callers pass sublist views (e.g. via
+/// `Int16List.sublistView(buffer, offsetInSamples)`, whose start is
+/// an element index) starting at the first frame to process, and the
+/// first `numSamples` entries of each list are read/written,
+/// mirroring upstream's raw pointers plus a frame count.
 abstract class BReverbModel {
-  /// Factory port of `BReverbModel::createBReverbModel`.
+  /// Factory port of `BReverbModel::createBReverbModel` for the
+  /// BIT16S (IntSample) renderer.
   ///
-  /// Deviation from upstream: the `rendererType` parameter is dropped;
-  /// this port only implements the BIT16S (IntSample) renderer.
+  /// Deviation from upstream: the `rendererType` parameter is dropped
+  /// in favour of the two factories; see [createBReverbModelFloat].
   static BReverbModel createBReverbModel(
     ReverbMode mode,
     bool mt32CompatibleModel,
   ) {
     return _BReverbModelImpl(mode, mt32CompatibleModel);
+  }
+
+  /// Factory port of `BReverbModel::createBReverbModel` for the
+  /// FLOAT (FloatSample) renderer.
+  static BReverbModel createBReverbModelFloat(
+    ReverbMode mode,
+    bool mt32CompatibleModel,
+  ) {
+    return _BReverbModelFloatImpl(mode, mt32CompatibleModel);
   }
 
   bool isOpen();
@@ -86,6 +108,16 @@ abstract class BReverbModel {
     Int16List outRight,
     int numSamples,
   );
+
+  /// Float overload of [process]. Returns false on an int model,
+  /// mirroring upstream's mismatched-renderer overload.
+  bool processFloat(
+    Float32List inLeft,
+    Float32List inRight,
+    Float32List outLeft,
+    Float32List outRight,
+    int numSamples,
+  );
 }
 
 // Because LA-32 chip makes it's output available to process by the Boss
@@ -96,6 +128,10 @@ const int _processDelay = 1; // PROCESS_DELAY
 
 const int _mode3AdditionalDelay = 1; // MODE_3_ADDITIONAL_DELAY
 const int _mode3FeedbackDelay = 1; // MODE_3_FEEDBACK_DELAY
+
+// Avoid denormals degrading performance, using biased input. Only
+// used by the FloatSample path (addDCBias is the identity for int).
+const double _bias = 1e-20; // BIAS (FloatSample, 1e-20f upstream)
 
 // Port of Synth::clipSampleEx(Bit32s) from Synth.h: clamp to
 // [-32768, 32767]. Kept private to this file per the port brief; the
@@ -130,6 +166,35 @@ int _quarterSample(int sample) => sample >> 2;
 // 32-bit mask is needed.
 int _mixCombs(int out1, int out2, int out3) {
   return _clipSampleEx(out1 + (out1 >> 1) + out2 + (out2 >> 1) + out3);
+}
+
+// ---- FloatSample specialisations (double math, see file header) ----
+
+// Port of Synth::clipSampleEx(float) from Synth.h: the identity
+// upstream, kept as a named call so float call sites mirror the
+// int path line-for-line.
+double _clipSampleExFloat(double sampleEx) => sampleEx;
+
+// Port of the FloatSample weirdMul: sample * addMask / 256.0.
+// The carryMask parameter is unused upstream (voided) and omitted.
+double _weirdMulFloat(double sample, int addMask) => sample * addMask / 256.0;
+
+// Port of FloatSample halveSample.
+double _halveSampleFloat(double sample) => 0.5 * sample;
+
+// Port of FloatSample quarterSample.
+double _quarterSampleFloat(double sample) => 0.25 * sample;
+
+// Port of FloatSample addDCBias.
+double _addDCBiasFloat(double sample) => sample + _bias;
+
+// Port of FloatSample addAllpassNoise: the identity.
+double _addAllpassNoiseFloat(double sample) => sample;
+
+// Port of mixCombs for FloatSample: 1.5 * (out1 + out2) + out3,
+// wrapped in the (identity) float clipSampleEx as upstream does.
+double _mixCombsFloat(double out1, double out2, double out3) {
+  return _clipSampleExFloat(1.5 * (out1 + out2) + out3);
 }
 
 class _BReverbSettings {
@@ -887,6 +952,399 @@ class _BReverbModelImpl extends BReverbModel {
     int numSamples,
   ) {
     _produceOutput(inLeft, inRight, outLeft, outRight, numSamples);
+    return true;
+  }
+
+  @override
+  bool processFloat(
+    Float32List inLeft,
+    Float32List inRight,
+    Float32List outLeft,
+    Float32List outRight,
+    int numSamples,
+  ) {
+    // Upstream mismatched-renderer overload returns false.
+    return false;
+  }
+}
+
+// Port of RingBuffer<FloatSample>. The internal buffer is Float64List
+// (double math, no per-operation binary32 rounding; see file header).
+class _RingBufferFloat {
+  final Float64List buffer;
+  final int size;
+  int index = 0;
+
+  _RingBufferFloat(this.size) : buffer = Float64List(size);
+
+  double next() {
+    if (++index >= size) {
+      index = 0;
+    }
+    return buffer[index];
+  }
+
+  bool isEmpty() {
+    // FloatSample specialization: sampleValueThreshold() == 0.001.
+    for (var i = 0; i < size; i++) {
+      final v = buffer[i];
+      if (v < -0.001 || v > 0.001) return false;
+    }
+    return true;
+  }
+
+  void mute() {
+    buffer.fillRange(0, size, 0.0);
+  }
+}
+
+// Port of AllpassFilter<FloatSample>.
+class _AllpassFilterFloat extends _RingBufferFloat {
+  _AllpassFilterFloat(super.size);
+
+  // This model corresponds to the allpass filter implementation of
+  // the real CM-32L device found from sample analysis.
+  double process(double input) {
+    final bufferOut = next();
+
+    // store input - feedback / 2
+    buffer[index] = input - _halveSampleFloat(bufferOut);
+
+    // return buffer output + feedforward / 2
+    return bufferOut + _halveSampleFloat(buffer[index]);
+  }
+}
+
+// Port of CombFilter<FloatSample>.
+class _CombFilterFloat extends _RingBufferFloat {
+  final int filterFactor;
+  int feedbackFactor = 0;
+
+  _CombFilterFloat(super.size, this.filterFactor);
+
+  // This model corresponds to the comb filter implementation of the
+  // real CM-32L device.
+  void process(double input) {
+    // the previously stored value
+    final last = buffer[index];
+
+    // prepare input + feedback
+    final filterIn = input + _weirdMulFloat(next(), feedbackFactor);
+
+    // store input + feedback processed by a low-pass filter
+    buffer[index] = _weirdMulFloat(last, filterFactor) - filterIn;
+  }
+
+  double getOutputAt(int outIndex) {
+    return buffer[(size + index - outIndex) % size];
+  }
+
+  void setFeedbackFactor(int useFeedbackFactor) {
+    feedbackFactor = useFeedbackFactor;
+  }
+}
+
+// Port of DelayWithLowPassFilter<FloatSample>.
+class _DelayWithLowPassFilterFloat extends _CombFilterFloat {
+  int amp;
+
+  _DelayWithLowPassFilterFloat(super.size, super.filterFactor, this.amp);
+
+  @override
+  void process(double input) {
+    // the previously stored value
+    final last = buffer[index];
+
+    // move to the next index
+    next();
+
+    // low-pass filter process
+    final lpfOut = _weirdMulFloat(last, filterFactor) + input;
+
+    // store lpfOut multiplied by LPF amp factor
+    buffer[index] = _weirdMulFloat(lpfOut, amp);
+  }
+}
+
+// Port of TapDelayCombFilter<FloatSample>.
+class _TapDelayCombFilterFloat extends _CombFilterFloat {
+  int outL = 0;
+  int outR = 0;
+
+  _TapDelayCombFilterFloat(super.size, super.filterFactor);
+
+  @override
+  void process(double input) {
+    // the previously stored value
+    final last = buffer[index];
+
+    // move to the next index
+    next();
+
+    // prepare input + feedback
+    // Actually, the size of the filter varies with the TIME
+    // parameter, the feedback sample is taken from the position just
+    // below the right output.
+    final filterIn =
+        input +
+        _weirdMulFloat(getOutputAt(outR + _mode3FeedbackDelay), feedbackFactor);
+
+    // store input + feedback processed by a low-pass filter
+    buffer[index] = _weirdMulFloat(last, filterFactor) - filterIn;
+  }
+
+  double getLeftOutput() {
+    return getOutputAt(outL + _processDelay + _mode3AdditionalDelay);
+  }
+
+  double getRightOutput() {
+    return getOutputAt(outR + _processDelay + _mode3AdditionalDelay);
+  }
+
+  void setOutputPositions(int useOutL, int useOutR) {
+    outL = useOutL;
+    outR = useOutR;
+  }
+}
+
+// Port of BReverbModelImpl<FloatSample>. Shares the settings tables
+// with the IntSample implementation; only the sample arithmetic,
+// ring buffers and the process entry point differ.
+class _BReverbModelFloatImpl extends BReverbModel {
+  List<_AllpassFilterFloat>? allpasses;
+  List<_CombFilterFloat>? combs;
+
+  final _BReverbSettings currentSettings;
+  final bool tapDelayMode;
+  int dryAmp = 0;
+  int wetLevel = 0;
+
+  _BReverbModelFloatImpl(ReverbMode mode, bool mt32CompatibleModel)
+    : currentSettings = mt32CompatibleModel
+          ? _getMT32Settings(mode)
+          : _getCM32LSettings(mode),
+      tapDelayMode = mode == ReverbMode.tapDelay;
+
+  @override
+  bool isOpen() {
+    return combs != null;
+  }
+
+  @override
+  void open() {
+    if (isOpen()) return;
+    if (currentSettings.numberOfAllpasses > 0) {
+      allpasses = [
+        for (var i = 0; i < currentSettings.numberOfAllpasses; i++)
+          _AllpassFilterFloat(currentSettings.allpassSizes![i]),
+      ];
+    }
+    if (tapDelayMode) {
+      combs = [
+        _TapDelayCombFilterFloat(
+          currentSettings.combSizes[0],
+          currentSettings.filterFactors[0],
+        ),
+      ];
+    } else {
+      combs = [
+        _DelayWithLowPassFilterFloat(
+          currentSettings.combSizes[0],
+          currentSettings.filterFactors[0],
+          currentSettings.lpfAmp,
+        ),
+        for (var i = 1; i < currentSettings.numberOfCombs; i++)
+          _CombFilterFloat(
+            currentSettings.combSizes[i],
+            currentSettings.filterFactors[i],
+          ),
+      ];
+    }
+    mute();
+  }
+
+  @override
+  void close() {
+    allpasses = null;
+    combs = null;
+  }
+
+  @override
+  void mute() {
+    if (allpasses != null) {
+      for (final filter in allpasses!) {
+        filter.mute();
+      }
+    }
+    if (combs != null) {
+      for (final filter in combs!) {
+        filter.mute();
+      }
+    }
+  }
+
+  @override
+  void setParameters(int time, int level) {
+    if (!isOpen()) return;
+    level &= 7;
+    time &= 7;
+    if (tapDelayMode) {
+      final comb = combs![0] as _TapDelayCombFilterFloat;
+      comb.setOutputPositions(
+        currentSettings.outLPositions[time],
+        currentSettings.outRPositions[time & 7],
+      );
+      comb.setFeedbackFactor(
+        currentSettings.feedbackFactors[((level < 3) || (time < 6)) ? 0 : 1],
+      );
+    } else {
+      for (var i = 1; i < currentSettings.numberOfCombs; i++) {
+        combs![i].setFeedbackFactor(
+          currentSettings.feedbackFactors[(i << 3) + time],
+        );
+      }
+    }
+    if (time == 0 && level == 0) {
+      dryAmp = wetLevel = 0;
+    } else {
+      if (tapDelayMode && ((time == 0) || (time == 1 && level == 1))) {
+        // Looks like MT-32 implementation has some minor quirks in
+        // this mode: for odd level values, the output level changes
+        // sometimes depending on the time value which doesn't seem
+        // right.
+        dryAmp = currentSettings.dryAmps[level + 8];
+      } else {
+        dryAmp = currentSettings.dryAmps[level];
+      }
+      wetLevel = currentSettings.wetLevels[level];
+    }
+  }
+
+  @override
+  bool isActive() {
+    if (!isOpen()) return false;
+    if (allpasses != null) {
+      for (final filter in allpasses!) {
+        if (!filter.isEmpty()) return true;
+      }
+    }
+    for (final filter in combs!) {
+      if (!filter.isEmpty()) return true;
+    }
+    return false;
+  }
+
+  @override
+  bool isMT32Compatible(ReverbMode mode) {
+    return identical(currentSettings, _getMT32Settings(mode));
+  }
+
+  // Port of produceOutput<FloatSample> for the FloatSample path.
+  void _produceOutputFloat(
+    Float32List inLeft,
+    Float32List inRight,
+    Float32List outLeft,
+    Float32List outRight,
+    int numSamples,
+  ) {
+    if (!isOpen()) {
+      // Synth::muteSampleBuffer on both outputs.
+      for (var i = 0; i < numSamples; i++) {
+        outLeft[i] = 0.0;
+        outRight[i] = 0.0;
+      }
+      return;
+    }
+
+    var inL = 0;
+    var inR = 0;
+    var outL = 0;
+    var outR = 0;
+    var remaining = numSamples;
+    while ((remaining--) > 0) {
+      double dry;
+
+      if (tapDelayMode) {
+        dry =
+            _halveSampleFloat(inLeft[inL++]) +
+            _halveSampleFloat(inRight[inR++]);
+      } else {
+        dry =
+            _quarterSampleFloat(inLeft[inL++]) +
+            _quarterSampleFloat(inRight[inR++]);
+      }
+
+      // Looks like dryAmp doesn't change in MT-32 but it does in
+      // CM-32L / LAPC-I.
+      dry = _weirdMulFloat(_addDCBiasFloat(dry), dryAmp);
+
+      if (tapDelayMode) {
+        final comb = combs![0] as _TapDelayCombFilterFloat;
+        comb.process(dry);
+        outLeft[outL++] = _clipSampleExFloat(
+          _weirdMulFloat(comb.getLeftOutput(), wetLevel),
+        );
+        outRight[outR++] = _clipSampleExFloat(
+          _weirdMulFloat(comb.getRightOutput(), wetLevel),
+        );
+      } else {
+        final entranceDelay = combs![0] as _DelayWithLowPassFilterFloat;
+        // If the output position is equal to the comb size, get it
+        // now in order not to loose it
+        var link = entranceDelay.getOutputAt(currentSettings.combSizes[0] - 1);
+
+        // Entrance LPF. Note, comb.process() differs a bit here.
+        entranceDelay.process(dry);
+
+        link = allpasses![0].process(_addAllpassNoiseFloat(link));
+        link = allpasses![1].process(link);
+        link = allpasses![2].process(link);
+
+        // If the output position is equal to the comb size, get it
+        // now in order not to loose it
+        final outL1 = combs![1].getOutputAt(
+          currentSettings.outLPositions[0] - 1,
+        );
+
+        combs![1].process(link);
+        combs![2].process(link);
+        combs![3].process(link);
+
+        final outL2 = combs![2].getOutputAt(currentSettings.outLPositions[1]);
+        final outL3 = combs![3].getOutputAt(currentSettings.outLPositions[2]);
+        final outSampleL = _mixCombsFloat(outL1, outL2, outL3);
+        outLeft[outL++] = _weirdMulFloat(outSampleL, wetLevel);
+
+        final outR1 = combs![1].getOutputAt(currentSettings.outRPositions[0]);
+        final outR2 = combs![2].getOutputAt(currentSettings.outRPositions[1]);
+        final outR3 = combs![3].getOutputAt(currentSettings.outRPositions[2]);
+        final outSampleR = _mixCombsFloat(outR1, outR2, outR3);
+        outRight[outR++] = _weirdMulFloat(outSampleR, wetLevel);
+      } // if (tapDelayMode)
+    } // while ((numSamples--) > 0)
+  }
+
+  @override
+  bool process(
+    Int16List inLeft,
+    Int16List inRight,
+    Int16List outLeft,
+    Int16List outRight,
+    int numSamples,
+  ) {
+    // Upstream mismatched-renderer overload returns false.
+    return false;
+  }
+
+  @override
+  bool processFloat(
+    Float32List inLeft,
+    Float32List inRight,
+    Float32List outLeft,
+    Float32List outRight,
+    int numSamples,
+  ) {
+    _produceOutputFloat(inLeft, inRight, outLeft, outRight, numSamples);
     return true;
   }
 }
