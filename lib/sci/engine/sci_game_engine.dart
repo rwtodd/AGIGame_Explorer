@@ -16,6 +16,9 @@ import 'package:flutter_agigame/domain/save_slot_info.dart';
 import 'package:flutter_agigame/domain/sierra_cursor.dart';
 import 'package:flutter_agigame/domain/sierra_game_session.dart';
 import 'package:flutter_agigame/domain/sound.dart';
+import 'package:flutter_agigame/engine/ai/local_command_translator.dart';
+import 'package:flutter_agigame/engine/ai/local_sidecar_manager.dart';
+import 'package:flutter_agigame/engine/ai/semantic_matcher.dart';
 import 'package:flutter_agigame/picture/picture_slicer.dart';
 import 'package:flutter_agigame/sci/engine/sci_game_state_serializer.dart';
 import 'package:flutter_agigame/sci/engine/sci_kernel.dart';
@@ -26,6 +29,7 @@ import 'package:flutter_agigame/sci/engine/sci_types.dart';
 import 'package:flutter_agigame/sci/engine/sci_vm.dart';
 import 'package:flutter_agigame/sci/loader/resource_type.dart';
 import 'package:flutter_agigame/sci/loader/volume.dart';
+import 'package:flutter_agigame/sci/parser/sci_said_extractor.dart';
 import 'package:flutter_agigame/sci/parser/sci_vocab.dart';
 import 'package:flutter_agigame/sci/script/sci_object.dart';
 import 'package:flutter_agigame/ui/core/view_texture_atlas.dart';
@@ -119,6 +123,126 @@ class SciGameEngine extends ChangeNotifier implements SierraGameSession {
   int prevRoomForSnapshot = 0;
   SciReg? gameObjForRestore;
   bool _started = false;
+
+  bool _isAiEnabled = false;
+
+  /// Whether local-AI command translation is enabled.
+  bool get isAiEnabled => _isAiEnabled;
+
+  set isAiEnabled(bool val) {
+    if (_isAiEnabled == val) return;
+    _isAiEnabled = val;
+    notifyListeners();
+  }
+
+  /// Cosine similarity threshold for embedding matching (default: 0.75).
+  double aiSimilarityThreshold = 0.75;
+
+  /// Local command translator instance (can be overridden for testing).
+  LocalCommandTranslator commandTranslator = LocalCommandTranslator();
+
+  /// App-managed `llama-server` sidecar lifecycle (can be overridden for testing).
+  LocalSidecarManager sidecarManager = LocalSidecarManager();
+
+  /// One-time model download progress (0.0–1.0, or null when unknown/idle).
+  final ValueNotifier<double?> aiDownloadProgress = ValueNotifier(null);
+
+  /// Human-readable local-AI setup status for settings UI.
+  final ValueNotifier<String> aiStatusMessage = ValueNotifier('');
+
+  bool _localAiReady = false;
+
+  /// Whether the local embedding server has been verified reachable.
+  bool get isLocalAiReady => _localAiReady;
+
+  Future<bool>? _ensureLocalAiFuture;
+
+  Future<bool> ensureLocalAi() {
+    if (_localAiReady) return Future.value(true);
+    // Single-flight: concurrent submits must not spawn duplicate servers.
+    _ensureLocalAiFuture ??= _doEnsureLocalAi().whenComplete(() {
+      _ensureLocalAiFuture = null;
+    });
+    return _ensureLocalAiFuture!;
+  }
+
+  Future<bool> _doEnsureLocalAi() async {
+    try {
+      final uri = await sidecarManager.ensureRunning(
+        onDownloadProgress: (p) => aiDownloadProgress.value = p,
+        onStatus: (s) => aiStatusMessage.value = s,
+      );
+      commandTranslator.embeddingService.updateEndpoint(uri);
+      // Strict 768-dim compatibility is enforced by the sidecar manager when
+      // adopting a server; here any live embedder readies the AI path.
+      final health = await commandTranslator.testConnection();
+      _localAiReady = health.success && (health.dimensions ?? 0) > 0;
+      if (!_localAiReady) {
+        aiStatusMessage.value =
+            'Local AI server responded unexpectedly (${health.message}).';
+      } else {
+        aiStatusMessage.value = '';
+        aiDownloadProgress.value = null;
+      }
+    } catch (e) {
+      debugPrint('[SciEngine] Local AI unavailable: $e');
+      aiStatusMessage.value = 'Local AI unavailable: $e';
+      _localAiReady = false;
+    }
+    return _localAiReady;
+  }
+
+  /// Shuts down the sidecar when (and only when) this engine spawned it.
+  Future<void> shutdownLocalAi() {
+    _localAiReady = false;
+    return sidecarManager.shutdown();
+  }
+
+  AiTranslationResult? _lastAiTranslation;
+
+  /// Most recent AI translation result, if AI translation took place.
+  AiTranslationResult? get lastAiTranslation => _lastAiTranslation;
+
+  /// Clears the last AI translation result.
+  void clearAiTranslation() {
+    _lastAiTranslation = null;
+    notifyListeners();
+  }
+
+  List<CandidateSentence>? _cachedSciAiCandidates;
+  Set<int>? _cachedSciAiSegmentKeys;
+
+  /// Cached SCI AI candidate count (test/debug observable).
+  int get debugSciAiCandidateCount => _cachedSciAiCandidates?.length ?? 0;
+
+  List<CandidateSentence> _sciAiCandidates() {
+    final segmentKeys = segManager.loadedScripts.keys.toSet();
+    final cached = _cachedSciAiCandidates;
+    final cachedKeys = _cachedSciAiSegmentKeys;
+    if (cached != null &&
+        cachedKeys != null &&
+        cachedKeys.length == segmentKeys.length &&
+        cachedKeys.containsAll(segmentKeys)) {
+      return cached;
+    }
+    final vocab = kernel.vocab;
+    final candidates = <CandidateSentence>[];
+    if (vocab != null) {
+      for (final phrase in extractSciCandidatesFromScripts(
+        segManager.loadedScripts.values,
+        vocab,
+      )) {
+        candidates.add(CandidateSentence(
+          id: phrase,
+          textToEmbed: phrase,
+          targetCommand: phrase,
+        ));
+      }
+    }
+    _cachedSciAiCandidates = candidates;
+    _cachedSciAiSegmentKeys = segmentKeys;
+    return candidates;
+  }
 
   Directory? _saveDirectory;
 
@@ -844,14 +968,70 @@ class SciGameEngine extends ChangeNotifier implements SierraGameSession {
     }
   }
 
+  /// Submits player text command, optionally translating via local AI if enabled.
+  /// If [command] begins with a colon (':'), AI translation is bypassed and the
+  /// remainder is submitted directly to the SCI parser.
   @override
   void submitCommand(String command) {
     final trimmed = command.trim();
     if (trimmed.isEmpty) return;
 
-    final actualInput = trimmed.startsWith(':') ? trimmed.substring(1).trim() : trimmed;
+    final isExplicitRaw = trimmed.startsWith(':');
+    final actualInput =
+        isExplicitRaw ? trimmed.substring(1).trim() : trimmed;
     if (actualInput.isEmpty) return;
 
+    if (isExplicitRaw) {
+      _lastAiTranslation = null;
+      _dispatchSaidCommand(actualInput);
+      return;
+    }
+    if (!isAiEnabled) {
+      _lastAiTranslation = null;
+      _dispatchSaidCommand(actualInput);
+      return;
+    }
+    unawaited(_submitCommandWithSciAi(actualInput));
+  }
+
+  Future<void> _submitCommandWithSciAi(String input) async {
+    _lastAiTranslation = null;
+    var target = input;
+    try {
+      if (await ensureLocalAi()) {
+        if (_isDisposed) return;
+        final candidates = _sciAiCandidates();
+        if (candidates.isNotEmpty) {
+          final result = await commandTranslator.semanticMatcher.findBestMatch(
+            userQuery: input,
+            candidates: candidates,
+            threshold: aiSimilarityThreshold,
+          );
+          if (_isDisposed) return;
+          if (result.hasMatch) {
+            final hit = result.matchedCandidate!;
+            _lastAiTranslation = AiTranslationResult(
+              originalInput: input,
+              translatedCommand: hit.targetCommand,
+              isRoomCommandMatch: true,
+              fromCache: result.fromCache,
+              similarityScore: result.score,
+            );
+            target = hit.targetCommand;
+          }
+        }
+      }
+    } catch (e) {
+      debugPrint('[SciEngine] AI translation failed, falling back: $e');
+      _lastAiTranslation = null;
+      target = input;
+    }
+    if (_isDisposed) return;
+    _dispatchSaidCommand(target);
+    if (_lastAiTranslation != null) notifyListeners();
+  }
+
+  void _dispatchSaidCommand(String actualInput) {
     kernel.activeCycleSaidSpecs.clear();
 
     final typeSel = selectors.type >= 0 ? selectors.type : (selectors.findSelector('type') ?? 83);
@@ -1311,6 +1491,9 @@ class SciGameEngine extends ChangeNotifier implements SierraGameSession {
     }
     atlasManager.dispose();
     kernel.dispose();
+    // Stop the sidecar only when this engine spawned it; adopted
+    // user-owned servers are left running (mirrors AGI dispose).
+    unawaited(sidecarManager.shutdown());
     super.dispose();
   }
 }

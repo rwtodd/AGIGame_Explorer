@@ -139,6 +139,8 @@ class _GameScreenState extends ConsumerState<GameScreen> {
           sci.setMt32Backend(
               SciMt32Backend.fromName(initSettings.audio.mt32Backend));
           sci.setUnditheredPictures(!initSettings.display.sciEnableDithering);
+          sci.aiSimilarityThreshold = initSettings.ai.similarityThreshold;
+          sci.isAiEnabled = initSettings.ai.enabled;
         }
       }
       _session.start();
@@ -715,6 +717,12 @@ class _GameScreenState extends ConsumerState<GameScreen> {
         _agiEngine!.aiModel = settings.ai.model;
         _agiEngine!.aiSimilarityThreshold = settings.ai.similarityThreshold;
         _agiEngine!.isAiEnabled = settings.ai.enabled;
+      } catch (_) {}
+    } else if (_sciEngine != null) {
+      try {
+        final settings = ref.watch(settingsProvider);
+        _sciEngine!.aiSimilarityThreshold = settings.ai.similarityThreshold;
+        _sciEngine!.isAiEnabled = settings.ai.enabled;
       } catch (_) {}
     }
 
