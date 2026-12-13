@@ -1,8 +1,12 @@
+import 'dart:async';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_agigame/audio/agi_fm_adapter.dart';
 import 'package:flutter_agigame/audio/agi_sound_player.dart';
 import 'package:flutter_agigame/audio/midi/dart_mt32_session.dart';
 import 'package:flutter_agigame/audio/midi/mt32_roms.dart';
@@ -21,6 +25,7 @@ import 'package:flutter_agigame/audio/sci_digital_sample_source.dart';
 import 'package:flutter_agigame/audio/sci_midi_file_builder.dart';
 import 'package:flutter_agigame/audio/wav_encoder.dart';
 import 'package:flutter_agigame/sci/engine/sci_midi_track.dart';
+import 'package:flutter_agigame/sci/engine/sci_note_spans.dart';
 import 'package:flutter_agigame/sci/engine/sci_sound.dart';
 import 'package:flutter_agigame/sci/loader/resource_type.dart';
 import 'package:flutter_agigame/sci/loader/volume.dart';
@@ -28,6 +33,7 @@ import 'package:flutter_agigame/ui/core/theme.dart';
 import 'package:flutter_agigame/ui/models/user_settings.dart';
 import 'package:flutter_agigame/ui/providers/game_launcher_provider.dart';
 import 'package:flutter_agigame/ui/providers/settings_provider.dart';
+import 'package:flutter_agigame/ui/screens/browsers/sci_sound_timeline.dart';
 import 'package:flutter_agigame/ui/screens/browsers/sound_browser_screen.dart';
 
 /// Playback/export renditions offered by the SCI sound browser.
@@ -43,7 +49,6 @@ enum SciSoundConfig {
   legacyTandy,
   legacyPcSpeaker,
   legacyEnhanced,
-  legacyEnhancedReverb,
   legacyFm,
 }
 
@@ -80,14 +85,35 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
 
   late final AgiSoundPlayer _player;
 
-  // Browser-local FM state (initialized from settings in initState,
-  // never written back), mirroring the AGI sound browser.
+  // Browser-local enhanced/FM state (initialized from settings in
+  // initState, never written back), mirroring the AGI sound browser.
+  WaveformType _waveform = WaveformType.pulseWidthModulation;
+  bool _enableReverb = false;
+  double _reverbMix = 0.28;
   String _fmPresetId = 'neutralKeys';
   double _fmGain = 1.0;
   double _fmNoiseGain = 1.0;
   AgiFmNoiseSource _fmNoiseSource = AgiFmNoiseSource.tandy;
   List<double> _voiceGains = List<double>.from(kDefaultVoiceGains);
   List<double> _voicePans = List<double>.from(kDefaultVoicePans);
+
+  double _volume = 0.8;
+  bool _isLooping = false;
+  double? _zoomScale; // null = fit-to-width
+  bool _followPlayhead = true;
+  int _pendingStartTick = 0;
+  final Set<int> _mutedChannels = {};
+  double _lastTrackWidth = 0;
+  double _lastViewportWidth = 0;
+  SciMidiTrack? _spansTrack;
+  List<SciNoteSpan> _spansCache = const [];
+
+  late final StreamSubscription<SoundPlaybackPosition> _positionSubscription;
+  final ValueNotifier<SoundPlaybackPosition> _positionNotifier = ValueNotifier(
+    SoundPlaybackPosition.zero,
+  );
+  final ScrollController _scrollController = ScrollController();
+  final FocusNode _focusNode = FocusNode();
 
   // Per-screen cached globals (bank / MT-32 patch / ROMs), loaded once.
   bool _globalsLoaded = false;
@@ -110,15 +136,22 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
   void initState() {
     super.initState();
     _player = widget.soundPlayer ?? AgiSoundPlayer();
-    _player.setVolume(0.8);
+    _player.setVolume(_volume);
+    _player.setLooping(_isLooping);
     _player.onFinished = () {
       if (mounted) setState(() {});
     };
+    _positionSubscription = _player.positionStream.listen((pos) {
+      _positionNotifier.value = pos;
+      _followPlayheadIfNeeded(pos);
+    });
 
     // Initialize browser-local FM state from global settings once
     // (local copy only), mirroring the AGI sound browser.
     try {
       final audio = ref.read(settingsProvider).audio;
+      // Like the AGI browser, waveform/reverb keep their browser
+      // defaults (PWM, reverb off, mix 0.28); only FM state is read.
       _fmPresetId = audio.fmPresetId;
       _fmGain = audio.fmGain;
       _fmNoiseGain = audio.fmNoiseGain;
@@ -146,6 +179,10 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
 
   @override
   void dispose() {
+    _positionSubscription.cancel();
+    _positionNotifier.dispose();
+    _scrollController.dispose();
+    _focusNode.dispose();
     _player.stop();
     if (widget.soundPlayer == null) {
       _player.dispose();
@@ -163,11 +200,12 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
     super.dispose();
   }
 
-  List<int> _soundNumbers(SciVolumeManager vol) => vol.resourceMap
-      .entriesForType(SciResourceType.sound)
-      .map((e) => e.id.number)
-      .toList()
-    ..sort();
+  List<int> _soundNumbers(SciVolumeManager vol) =>
+      vol.resourceMap
+          .entriesForType(SciResourceType.sound)
+          .map((e) => e.id.number)
+          .toList()
+        ..sort();
 
   // ---- settings helpers (guarded; the browser must build without them) ----
 
@@ -180,42 +218,35 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
   }
 
   String _configLabel(SciSoundConfig config) => switch (config) {
-        SciSoundConfig.adLibStereo =>
-          'AdLib / Sound Blaster (OPL2 stereo — as in game)',
-        SciSoundConfig.adLibMono => 'AdLib (OPL2 mono)',
-        SciSoundConfig.digitalSample => 'Digital sample (Sound Blaster)',
-        SciSoundConfig.mt32Dart => 'MT-32 (Dart port)',
-        SciSoundConfig.mt32Ffi => 'MT-32 (FFI munt)',
-        SciSoundConfig.legacyTandy => 'Legacy — Tandy 3-Voice + Noise',
-        SciSoundConfig.legacyPcSpeaker => 'Legacy — IBM PC Speaker',
-        SciSoundConfig.legacyEnhanced => 'Legacy — Enhanced (PWM)',
-        SciSoundConfig.legacyEnhancedReverb => 'Legacy — Enhanced + Reverb',
-        SciSoundConfig.legacyFm => 'Legacy — FM Presets (OPL2)',
-      };
+    SciSoundConfig.adLibStereo =>
+      'AdLib / Sound Blaster (OPL2 stereo — as in game)',
+    SciSoundConfig.adLibMono => 'AdLib (OPL2 mono)',
+    SciSoundConfig.digitalSample => 'Digital sample (Sound Blaster)',
+    SciSoundConfig.mt32Dart => 'MT-32 (Dart port)',
+    SciSoundConfig.mt32Ffi => 'MT-32 (FFI munt)',
+    SciSoundConfig.legacyTandy => 'Legacy — Tandy 3-Voice + Noise',
+    SciSoundConfig.legacyPcSpeaker => 'Legacy — IBM PC Speaker',
+    SciSoundConfig.legacyEnhanced => 'Legacy — Enhanced (PWM)',
+    SciSoundConfig.legacyFm => 'Legacy — FM Presets (OPL2)',
+  };
 
   _RenditionGroup _groupFor(SciSoundConfig config) => switch (config) {
-        SciSoundConfig.adLibStereo ||
-        SciSoundConfig.adLibMono =>
-          _RenditionGroup.adLib,
-        SciSoundConfig.digitalSample => _RenditionGroup.digital,
-        SciSoundConfig.mt32Dart ||
-        SciSoundConfig.mt32Ffi =>
-          _RenditionGroup.mt32,
-        SciSoundConfig.legacyTandy ||
-        SciSoundConfig.legacyPcSpeaker ||
-        SciSoundConfig.legacyEnhanced ||
-        SciSoundConfig.legacyEnhancedReverb ||
-        SciSoundConfig.legacyFm =>
-          _RenditionGroup.legacy,
-      };
+    SciSoundConfig.adLibStereo ||
+    SciSoundConfig.adLibMono => _RenditionGroup.adLib,
+    SciSoundConfig.digitalSample => _RenditionGroup.digital,
+    SciSoundConfig.mt32Dart || SciSoundConfig.mt32Ffi => _RenditionGroup.mt32,
+    SciSoundConfig.legacyTandy ||
+    SciSoundConfig.legacyPcSpeaker ||
+    SciSoundConfig.legacyEnhanced ||
+    SciSoundConfig.legacyFm => _RenditionGroup.legacy,
+  };
 
   SciMt32Backend _backendFor(SciSoundConfig config) =>
       config == SciSoundConfig.mt32Ffi
-          ? SciMt32Backend.ffi
-          : SciMt32Backend.dart;
+      ? SciMt32Backend.ffi
+      : SciMt32Backend.dart;
 
-  bool get _isMt32 =>
-      _groupFor(_selectedConfig) == _RenditionGroup.mt32;
+  bool get _isMt32 => _groupFor(_selectedConfig) == _RenditionGroup.mt32;
   bool get _isDigital => _selectedConfig == SciSoundConfig.digitalSample;
 
   /// Kernel AdLib profile rule (`SciKernel._startSlotAudio`): early
@@ -224,22 +255,22 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
       vol.isEarlySci0 ? SciAdlibProfile.sci0Early : SciAdlibProfile.sci0Late;
 
   SoundRenderMethod _legacyMethod(SciSoundConfig config) => switch (config) {
-        SciSoundConfig.legacyTandy => SoundRenderMethod.tandy3VoiceNoise,
-        SciSoundConfig.legacyPcSpeaker =>
-          SoundRenderMethod.ibmPcSingleChannel,
-        SciSoundConfig.legacyEnhanced ||
-        SciSoundConfig.legacyEnhancedReverb =>
-          SoundRenderMethod.enhanced,
-        SciSoundConfig.legacyFm => SoundRenderMethod.fmPresets,
-        _ => SoundRenderMethod.tandy3VoiceNoise,
-      };
+    SciSoundConfig.legacyTandy => SoundRenderMethod.tandy3VoiceNoise,
+    SciSoundConfig.legacyPcSpeaker => SoundRenderMethod.ibmPcSingleChannel,
+    SciSoundConfig.legacyEnhanced => SoundRenderMethod.enhanced,
+    SciSoundConfig.legacyFm => SoundRenderMethod.fmPresets,
+    _ => SoundRenderMethod.tandy3VoiceNoise,
+  };
 
   SynthesizerConfig _legacyConfig(SciSoundConfig config) =>
       buildSoundBrowserConfig(
         method: _legacyMethod(config),
-        enableReverb: config == SciSoundConfig.legacyEnhancedReverb,
-        reverbMix: 0.28,
-        masterVolume: 0.8,
+        waveform: _waveform,
+        enableReverb: config == SciSoundConfig.legacyEnhanced
+            ? _enableReverb
+            : false,
+        reverbMix: config == SciSoundConfig.legacyEnhanced ? _reverbMix : 0.28,
+        masterVolume: _volume,
         fmPresetId: _fmPresetId,
         fmGain: _fmGain,
         fmNoiseGain: _fmNoiseGain,
@@ -247,6 +278,126 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
         voiceGains: _voiceGains,
         voicePans: _voicePans,
       );
+
+  bool get _isLegacy => _groupFor(_selectedConfig) == _RenditionGroup.legacy;
+
+  /// Channel mute is only meaningful for the channel-addressed
+  /// renditions (AdLib/MT-32); legacy and digital ignore it.
+  bool get _muteApplicable =>
+      _groupFor(_selectedConfig) == _RenditionGroup.adLib ||
+      _groupFor(_selectedConfig) == _RenditionGroup.mt32;
+
+  /// [track] with muted channels' events removed (every other field
+  /// preserved); the raw track when nothing is muted. No copyWith
+  /// exists on SciMidiTrack, so all fields are passed explicitly.
+  SciMidiTrack _effectiveTrack(SciMidiTrack track) {
+    if (_mutedChannels.isEmpty) return track;
+    return SciMidiTrack(
+      variant: track.variant,
+      headerSize: track.headerSize,
+      flagsByte: track.flagsByte,
+      soundFormat: track.soundFormat,
+      sci1TrackType: track.sci1TrackType,
+      hasDigitalSample: track.hasDigitalSample,
+      sampleFlagSetButNoData: track.sampleFlagSetButNoData,
+      sample: track.sample,
+      channels: track.channels,
+      events: track.events
+          .where((e) => !_mutedChannels.contains(e.channel))
+          .toList(),
+      cues: track.cues,
+      loopTick: track.loopTick,
+      totalTicks: track.totalTicks,
+      hasEndOfTrack: track.hasEndOfTrack,
+      isTruncated: track.isTruncated,
+      truncatedTail: track.truncatedTail,
+    );
+  }
+
+  List<SciNoteSpan> _spansFor(SciMidiTrack track) {
+    if (!identical(_spansTrack, track)) {
+      _spansTrack = track;
+      _spansCache = sciNoteSpans(track);
+    }
+    return _spansCache;
+  }
+
+  int _displayTotalTicks(SciMidiTrack? track) {
+    if (_isDigital) {
+      return track?.sample?.durationTicks ?? track?.totalTicks ?? 0;
+    }
+    return track?.totalTicks ?? 0;
+  }
+
+  void _followPlayheadIfNeeded(SoundPlaybackPosition pos) {
+    if (!_followPlayhead || !_scrollController.hasClients) return;
+    if (pos.status != SoundPlayerStatus.playing) return;
+    final total = pos.totalTicks;
+    if (total <= 0 || _lastTrackWidth <= 0) return;
+    // Scroll content has 20px padding left of the track.
+    final x = 20 + (pos.currentTick / total) * _lastTrackWidth;
+    final offset = _scrollController.offset;
+    final viewport = _lastViewportWidth > 0
+        ? _lastViewportWidth
+        : _scrollController.position.viewportDimension;
+    if (x < offset || x > offset + viewport) {
+      final target = (x - 40).clamp(
+        0.0,
+        _scrollController.position.maxScrollExtent,
+      );
+      _scrollController.jumpTo(target);
+    }
+  }
+
+  /// Scrub target shared by ruler, roll, and the progress slider.
+  Future<void> _seekScrub(int tick, int totalTicks) async {
+    final clamped = tick.clamp(0, totalTicks < 0 ? 0 : totalTicks);
+    if (_player.isPlaying || _player.isPaused) {
+      await _player.seekToTick(clamped);
+      _pendingStartTick = clamped;
+    } else {
+      _pendingStartTick = clamped;
+      final totalSeconds = totalTicks / 60.0;
+      _positionNotifier.value = SoundPlaybackPosition(
+        currentTick: clamped,
+        totalTicks: totalTicks,
+        currentSeconds: clamped / 60.0,
+        totalSeconds: totalSeconds,
+        progressFraction: totalTicks > 0 ? clamped / totalTicks : 0.0,
+        status: SoundPlayerStatus.stopped,
+      );
+    }
+  }
+
+  /// Restart legacy playback at the current tick after a submenu
+  /// control changes (only while playing).
+  Future<void> _applyLegacyLive() async {
+    if (!_isLegacy || !_player.isPlaying) return;
+    final vol = ref.read(launcherProvider).sciVolumeManager;
+    if (vol == null) return;
+    final parsed = _parsedFor(vol, _selectedSoundNumber, _selectedConfig);
+    if (parsed == null) return;
+    try {
+      await _player.play(
+        parsed.sound,
+        config: _legacyConfig(_selectedConfig),
+        startTick: _positionNotifier.value.currentTick,
+      );
+    } catch (e) {
+      _showError('Play failed: $e');
+    }
+    if (mounted) setState(() {});
+  }
+
+  void _onKey(KeyEvent event) {
+    if (event is KeyDownEvent) {
+      if (event.logicalKey == LogicalKeyboardKey.space) {
+        _togglePlayPause();
+      } else if (event.logicalKey == LogicalKeyboardKey.keyS) {
+        _stopPlayback();
+      }
+    }
+  }
 
   _Mt32Slot _slotFor(SciMt32Backend backend) =>
       _mt32Slots.putIfAbsent(backend, _Mt32Slot.new);
@@ -285,8 +436,8 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
       headerSize: isSci1
           ? null
           : (vol.isEarlySci0
-              ? Sci0SoundParser.headerEarly
-              : Sci0SoundParser.headerLate),
+                ? Sci0SoundParser.headerEarly
+                : Sci0SoundParser.headerLate),
       soundFormat: isSci1
           ? SciMidiSoundFormat.sci1MultiTrack
           : SciMidiSoundFormat.sci0,
@@ -295,11 +446,16 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
   }
 
   SciParsedSound? _parsedFor(
-          SciVolumeManager vol, int number, SciSoundConfig config) =>
-      _parsedForGroup(vol, number, _groupFor(config));
+    SciVolumeManager vol,
+    int number,
+    SciSoundConfig config,
+  ) => _parsedForGroup(vol, number, _groupFor(config));
 
   SciParsedSound? _parsedForGroup(
-      SciVolumeManager vol, int number, _RenditionGroup group) {
+    SciVolumeManager vol,
+    int number,
+    _RenditionGroup group,
+  ) {
     final key = (number, group);
     if (_parseCache.containsKey(key)) return _parseCache[key];
     SciParsedSound? parsed;
@@ -338,7 +494,10 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
 
   /// Null when [config] is available for [number]; otherwise the reason.
   String? _unavailableReason(
-      SciVolumeManager vol, int number, SciSoundConfig config) {
+    SciVolumeManager vol,
+    int number,
+    SciSoundConfig config,
+  ) {
     _ensureGlobals(vol);
     switch (_groupFor(config)) {
       case _RenditionGroup.adLib:
@@ -348,7 +507,7 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
         }
         return _parsedFor(vol, number, config) == null
             ? (_parseErrors[(number, _RenditionGroup.adLib)] ??
-                'AdLib rendition unavailable')
+                  'AdLib rendition unavailable')
             : null;
       case _RenditionGroup.digital:
         final parsed = _parsedFor(vol, number, config);
@@ -373,12 +532,12 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
         }
         return _parsedFor(vol, number, config) == null
             ? (_parseErrors[(number, _RenditionGroup.mt32)] ??
-                'MT-32 rendition unavailable')
+                  'MT-32 rendition unavailable')
             : null;
       case _RenditionGroup.legacy:
         return _parsedFor(vol, number, config) == null
             ? (_parseErrors[(number, _RenditionGroup.legacy)] ??
-                'Legacy rendition unavailable')
+                  'Legacy rendition unavailable')
             : null;
     }
   }
@@ -408,14 +567,14 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
     try {
       session = switch (backend) {
         SciMt32Backend.dart => DartMt32Session.open(
-            controlRomPath: roms.controlPath,
-            pcmRomPath: roms.pcmPath,
-          ),
+          controlRomPath: roms.controlPath,
+          pcmRomPath: roms.pcmPath,
+        ),
         SciMt32Backend.ffi => Mt32EmuSynth.open(
-            bindings: Mt32EmuLibrary.load(),
-            controlRomPath: roms.controlPath,
-            pcmRomPath: roms.pcmPath,
-          ),
+          bindings: Mt32EmuLibrary.load(),
+          controlRomPath: roms.controlPath,
+          pcmRomPath: roms.pcmPath,
+        ),
       };
       final driver = SciMt32Driver(patch: patch, sink: session)..open();
       slot.session = session;
@@ -443,7 +602,10 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
 
   void _selectSound(SciVolumeManager vol, int number) {
     _player.stop();
+    _pendingStartTick = 0;
+    _positionNotifier.value = SoundPlaybackPosition.zero;
     setState(() {
+      _zoomScale = null;
       _selectedSoundNumber = number;
       // The selected config deliberately persists: availability is
       // per-sound, selection is the user's.
@@ -452,6 +614,8 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
 
   void _selectConfig(SciSoundConfig config) {
     _player.stop();
+    _pendingStartTick = 0;
+    _positionNotifier.value = SoundPlaybackPosition.zero;
     setState(() {
       _selectedConfig = config;
     });
@@ -459,7 +623,23 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
 
   void _stopPlayback() {
     _player.stop();
+    _pendingStartTick = 0;
+    _positionNotifier.value = SoundPlaybackPosition.zero;
     if (mounted) setState(() {});
+  }
+
+  void _toggleMute(int channel) {
+    if (!_muteApplicable) return;
+    _player.stop();
+    _pendingStartTick = 0;
+    _positionNotifier.value = SoundPlaybackPosition.zero;
+    setState(() {
+      if (_mutedChannels.contains(channel)) {
+        _mutedChannels.remove(channel);
+      } else {
+        _mutedChannels.add(channel);
+      }
+    });
   }
 
   Future<void> _togglePlayPause() async {
@@ -481,9 +661,10 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
       switch (_selectedConfig) {
         case SciSoundConfig.adLibStereo:
         case SciSoundConfig.adLibMono:
-          final track = parsed.track;
+          if (parsed.track == null) return;
+          final track = _effectiveTrack(parsed.track!);
           final bank = _adLibBank;
-          if (track == null || bank == null) return;
+          if (bank == null) return;
           // Mirror the kernel: explicit profile from the volume,
           // stereo dual-OPL2 for the as-in-game rendition.
           await _player.playPcmSource(
@@ -491,10 +672,10 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
               track,
               bank,
               profile: _adLibProfile(vol),
-              stereoDualOpl2:
-                  _selectedConfig == SciSoundConfig.adLibStereo,
+              stereoDualOpl2: _selectedConfig == SciSoundConfig.adLibStereo,
             ),
             totalTicks: track.totalTicks,
+            startTick: _pendingStartTick,
           );
         case SciSoundConfig.digitalSample:
           final sample = parsed.track?.sample;
@@ -502,11 +683,12 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
           await _player.playPcmSource(
             SciDigitalSamplePcmSource(sample),
             totalTicks: sample.durationTicks,
+            startTick: _pendingStartTick,
           );
         case SciSoundConfig.mt32Dart:
         case SciSoundConfig.mt32Ffi:
-          final track = parsed.track;
-          if (track == null) return;
+          if (parsed.track == null) return;
+          final track = _effectiveTrack(parsed.track!);
           final backend = _backendFor(_selectedConfig);
           if (!_ensureMt32Session(backend)) {
             if (mounted) setState(() {});
@@ -516,18 +698,22 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
           await _player.playPcmSource(
             SciMt32PcmSource(track, driver: slot.driver!, synth: slot.session!),
             totalTicks: track.totalTicks,
+            startTick: _pendingStartTick,
           );
         case SciSoundConfig.legacyTandy:
         case SciSoundConfig.legacyPcSpeaker:
         case SciSoundConfig.legacyEnhanced:
-        case SciSoundConfig.legacyEnhancedReverb:
         case SciSoundConfig.legacyFm:
-          await _player.play(parsed.sound,
-              config: _legacyConfig(_selectedConfig));
+          await _player.play(
+            parsed.sound,
+            config: _legacyConfig(_selectedConfig),
+            startTick: _pendingStartTick,
+          );
       }
     } catch (e) {
       _showError('Play failed: $e');
     }
+    _pendingStartTick = 0;
     if (mounted) setState(() {});
   }
 
@@ -566,35 +752,39 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
       switch (_selectedConfig) {
         case SciSoundConfig.adLibStereo:
         case SciSoundConfig.adLibMono:
-          final track = parsed.track;
+          if (parsed.track == null) return;
+          final track = _effectiveTrack(parsed.track!);
           final bank = _adLibBank;
-          if (track == null || bank == null) return;
-          wavBytes = sciAdLibRenderToWav(sciAdLibRenderTrack(
-            track,
-            bank,
-            stereo: _selectedConfig == SciSoundConfig.adLibStereo,
-            profile: _adLibProfile(vol),
-          ));
+          if (bank == null) return;
+          wavBytes = sciAdLibRenderToWav(
+            sciAdLibRenderTrack(
+              track,
+              bank,
+              stereo: _selectedConfig == SciSoundConfig.adLibStereo,
+              profile: _adLibProfile(vol),
+            ),
+          );
         case SciSoundConfig.digitalSample:
           final sample = parsed.track?.sample;
           if (sample == null || !sample.isPlayable) return;
           wavBytes = _renderDigitalWav(sample);
         case SciSoundConfig.mt32Dart:
         case SciSoundConfig.mt32Ffi:
-          final track = parsed.track;
+          if (parsed.track == null) return;
+          final track = _effectiveTrack(parsed.track!);
           final patch = _mt32Patch;
-          if (track == null || patch == null) return;
+          if (patch == null) return;
           final backend = _backendFor(_selectedConfig);
           if (!_ensureMt32Session(backend)) {
             if (mounted) setState(() {});
             return;
           }
           wavBytes = sciMt32RenderToWav(
-              sciMt32RenderTrack(track, patch, _slotFor(backend).session!));
+            sciMt32RenderTrack(track, patch, _slotFor(backend).session!),
+          );
         case SciSoundConfig.legacyTandy:
         case SciSoundConfig.legacyPcSpeaker:
         case SciSoundConfig.legacyEnhanced:
-        case SciSoundConfig.legacyEnhancedReverb:
         case SciSoundConfig.legacyFm:
           wavBytes = PcmSynthesizer(_legacyConfig(_selectedConfig))
               .renderWav(parsed.sound);
@@ -621,11 +811,13 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
     final vol = ref.read(launcherProvider).sciVolumeManager;
     if (vol == null) return;
     final parsed = _parsedFor(vol, _selectedSoundNumber, _selectedConfig);
-    final track = parsed?.track;
-    if (track == null) return;
+    if (parsed?.track == null) return;
+    final track = _effectiveTrack(parsed!.track!);
     try {
-      final midiBytes =
-          buildSciMidiFile(track, soundNumber: _selectedSoundNumber);
+      final midiBytes = buildSciMidiFile(
+        track,
+        soundNumber: _selectedSoundNumber,
+      );
       final fileName =
           'sci_sound_${_selectedSoundNumber.toString().padLeft(3, '0')}.mid';
       final uri = await FilePickerPlatform.instance.saveFile(
@@ -649,17 +841,24 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
   @override
   Widget build(BuildContext context) {
     final vol = ref.watch(launcherProvider).sciVolumeManager;
-    return Scaffold(
-      backgroundColor: AgiTheme.egaBlack,
-      appBar: vol == null ? _buildAppBar(const []) : _buildAppBar(_soundNumbers(vol)),
-      body: vol == null
-          ? const Center(
-              child: Text(
-                'No SCI game loaded',
-                style: TextStyle(color: AgiTheme.egaWhite, fontSize: 16),
-              ),
-            )
-          : _buildBody(vol),
+    return KeyboardListener(
+      focusNode: _focusNode,
+      autofocus: true,
+      onKeyEvent: _onKey,
+      child: Scaffold(
+        backgroundColor: AgiTheme.egaBlack,
+        appBar: vol == null
+            ? _buildAppBar(const [])
+            : _buildAppBar(_soundNumbers(vol)),
+        body: vol == null
+            ? const Center(
+                child: Text(
+                  'No SCI game loaded',
+                  style: TextStyle(color: AgiTheme.egaWhite, fontSize: 16),
+                ),
+              )
+            : _buildBody(vol),
+      ),
     );
   }
 
@@ -748,7 +947,67 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
           ],
         ],
       ),
+      actions: [
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.zoom_in, size: 16, color: AgiTheme.egaMuted),
+            const SizedBox(width: 4),
+            const Text(
+              'Zoom',
+              style: TextStyle(color: AgiTheme.egaMuted, fontSize: 12),
+            ),
+            SizedBox(
+              width: 110,
+              child: SliderTheme(
+                data: SliderTheme.of(context).copyWith(
+                  trackHeight: 2,
+                  thumbShape: const RoundSliderThumbShape(
+                    enabledThumbRadius: 6,
+                  ),
+                ),
+                child: Slider(
+                  value: (_zoomScale ?? _fitZoomApprox(track)).clamp(
+                    0.05,
+                    16.0,
+                  ),
+                  min: 0.05,
+                  max: 16.0,
+                  activeColor: AgiTheme.egaAmber,
+                  inactiveColor: AgiTheme.egaBorder,
+                  onChanged: (v) => setState(() => _zoomScale = v),
+                ),
+              ),
+            ),
+            TextButton(
+              onPressed: track != null
+                  ? () => setState(() => _zoomScale = null)
+                  : null,
+              child: const Text(
+                'Fit',
+                style: TextStyle(color: AgiTheme.egaCyan, fontSize: 12),
+              ),
+            ),
+            FilterChip(
+              label: const Text('Follow', style: TextStyle(fontSize: 11)),
+              selected: _followPlayhead,
+              onSelected: (v) => setState(() => _followPlayhead = v),
+            ),
+          ],
+        ),
+        const SizedBox(width: 16),
+      ],
     );
+  }
+
+  double _fitZoomApprox(SciMidiTrack? track) {
+    final total = _displayTotalTicks(track);
+    if (total <= 0) return 1.0;
+    final viewport = (MediaQuery.of(context).size.width - 340 - 40).clamp(
+      50.0,
+      4000.0,
+    );
+    return (viewport / total).clamp(0.05, 16.0);
   }
 
   Widget _buildBody(SciVolumeManager vol) {
@@ -777,13 +1036,15 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
       ('FM', [SciSoundConfig.adLibStereo, SciSoundConfig.adLibMono]),
       ('SAMPLE', [SciSoundConfig.digitalSample]),
       ('MT-32', [SciSoundConfig.mt32Dart, SciSoundConfig.mt32Ffi]),
-      ('LEGACY SYNTH', [
-        SciSoundConfig.legacyTandy,
-        SciSoundConfig.legacyPcSpeaker,
-        SciSoundConfig.legacyEnhanced,
-        SciSoundConfig.legacyEnhancedReverb,
-        SciSoundConfig.legacyFm,
-      ]),
+      (
+        'LEGACY SYNTH',
+        [
+          SciSoundConfig.legacyTandy,
+          SciSoundConfig.legacyPcSpeaker,
+          SciSoundConfig.legacyEnhanced,
+          SciSoundConfig.legacyFm,
+        ],
+      ),
     ];
 
     return Row(
@@ -813,7 +1074,9 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
                     Text(
                       selectedMt32Error,
                       style: const TextStyle(
-                          fontSize: 11, color: AgiTheme.egaRed),
+                        fontSize: 11,
+                        color: AgiTheme.egaRed,
+                      ),
                     ),
                   ],
                   const SizedBox(height: 20),
@@ -831,30 +1094,7 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
                   const SizedBox(height: 20),
                   _sectionTitle('PLAYBACK'),
                   const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: ElevatedButton.icon(
-                          onPressed: track != null && selectedReason == null
-                              ? _togglePlayPause
-                              : null,
-                          icon: Icon(_player.isPlaying
-                              ? Icons.pause
-                              : Icons.play_arrow),
-                          label:
-                              Text(_player.isPlaying ? 'Pause' : 'Play'),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: OutlinedButton.icon(
-                          onPressed: _stopPlayback,
-                          icon: const Icon(Icons.stop),
-                          label: const Text('Stop'),
-                        ),
-                      ),
-                    ],
-                  ),
+                  _buildTransport(track, selectedReason == null),
                   const SizedBox(height: 20),
                   _sectionTitle('EXPORT'),
                   const SizedBox(height: 8),
@@ -867,8 +1107,9 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
                   ),
                   const SizedBox(height: 8),
                   OutlinedButton.icon(
-                    onPressed:
-                        track != null && !_isDigital ? _exportMidi : null,
+                    onPressed: track != null && !_isDigital
+                        ? _exportMidi
+                        : null,
                     icon: const Icon(Icons.file_download_outlined),
                     label: const Text('EXPORT MIDI'),
                   ),
@@ -880,53 +1121,375 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
         Expanded(
           child: Container(
             color: const Color(0xFF080B0F),
-            child: Center(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: sample != null && sample.isPlayable
-                    ? Text(
-                        'SOUND $_selectedSoundNumber\n${_configLabel(_selectedConfig)}\n${sample.durationTicks} ticks',
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          color: AgiTheme.egaWhite,
-                          fontSize: 18,
-                          height: 1.6,
-                        ),
-                      )
-                    : track != null && !_isDigital
-                        ? Text(
-                            'SOUND $_selectedSoundNumber\n${_configLabel(_selectedConfig)}\n${track.totalTicks} ticks',
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          color: AgiTheme.egaWhite,
-                          fontSize: 18,
-                          height: 1.6,
-                        ),
-                      )
-                    : Text(
-                        selectedReason ??
-                            'Sound $_selectedSoundNumber unavailable',
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                            color: AgiTheme.egaMuted, fontSize: 14),
-                      ),
-              ),
-            ),
+            child: _buildTimelineArea(track, sample, selectedReason),
           ),
         ),
       ],
     );
   }
 
-  Widget _sectionTitle(String title) => Text(
-        title,
-        style: const TextStyle(
-          color: AgiTheme.egaCyan,
-          fontSize: 12,
-          fontWeight: FontWeight.bold,
-          letterSpacing: 1.0,
+  Widget _buildTransport(SciMidiTrack? track, bool available) {
+    final totalTicks = _displayTotalTicks(track);
+    final totalSeconds = totalTicks / 60.0;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        ValueListenableBuilder<SoundPlaybackPosition>(
+          valueListenable: _positionNotifier,
+          builder: (context, pos, _) => Text(
+            'Tick: ${pos.currentTick} / $totalTicks'
+            '  ${pos.currentSeconds.toStringAsFixed(2)} / ${totalSeconds.toStringAsFixed(2)} s',
+            style: const TextStyle(
+              color: AgiTheme.egaWhite,
+              fontSize: 11,
+              fontFamily: 'Courier',
+            ),
+          ),
+        ),
+        ValueListenableBuilder<SoundPlaybackPosition>(
+          valueListenable: _positionNotifier,
+          builder: (context, pos, _) => SliderTheme(
+            data: SliderTheme.of(context).copyWith(
+              trackHeight: 4,
+              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+              overlayShape: const RoundSliderOverlayShape(overlayRadius: 10),
+            ),
+            child: Slider(
+              value: totalTicks > 0
+                  ? (pos.currentTick / totalTicks).clamp(0.0, 1.0)
+                  : 0.0,
+              activeColor: AgiTheme.egaAmber,
+              inactiveColor: const Color(0xFF2D333B),
+              onChanged: available && totalTicks > 0
+                  ? (val) => _seekScrub((val * totalTicks).round(), totalTicks)
+                  : null,
+            ),
+          ),
+        ),
+        Row(
+          children: [
+            Expanded(
+              child: ElevatedButton.icon(
+                onPressed: track != null && available ? _togglePlayPause : null,
+                icon: Icon(_player.isPlaying ? Icons.pause : Icons.play_arrow),
+                label: Text(_player.isPlaying ? 'Pause' : 'Play'),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: _stopPlayback,
+                icon: const Icon(Icons.stop),
+                label: const Text('Stop'),
+              ),
+            ),
+            const SizedBox(width: 8),
+            IconButton(
+              icon: Icon(
+                _isLooping ? Icons.repeat_one : Icons.repeat,
+                color: _isLooping ? AgiTheme.egaAmber : AgiTheme.egaMuted,
+              ),
+              tooltip: _isLooping ? 'Looping Enabled' : 'Looping Disabled',
+              onPressed: () => setState(() {
+                _isLooping = !_isLooping;
+                _player.setLooping(_isLooping);
+              }),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Icon(
+              _volume == 0.0 ? Icons.volume_off : Icons.volume_up,
+              size: 16,
+              color: AgiTheme.egaMuted,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: SliderTheme(
+                data: SliderTheme.of(context).copyWith(
+                  trackHeight: 2,
+                  thumbShape: const RoundSliderThumbShape(
+                    enabledThumbRadius: 5,
+                  ),
+                ),
+                child: Slider(
+                  value: _volume,
+                  min: 0.0,
+                  max: 1.0,
+                  activeColor: AgiTheme.egaCyan,
+                  inactiveColor: AgiTheme.egaBorder,
+                  onChanged: (v) => setState(() {
+                    _volume = v;
+                    _player.setVolume(v);
+                  }),
+                ),
+              ),
+            ),
+            Text(
+              '${(_volume * 100).round()}%',
+              style: const TextStyle(color: AgiTheme.egaMuted, fontSize: 11),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildTimelineArea(
+    SciMidiTrack? track,
+    SciMidiSample? sample,
+    String? selectedReason,
+  ) {
+    if (track == null && sample == null) {
+      return Center(
+        child: Text(
+          selectedReason ?? 'Sound $_selectedSoundNumber unavailable',
+          textAlign: TextAlign.center,
+          style: const TextStyle(color: AgiTheme.egaMuted, fontSize: 14),
         ),
       );
+    }
+    final totalTicks = _displayTotalTicks(track);
+    final isWaveform = _isDigital && sample != null;
+    final spans = track != null ? _spansFor(track) : const <SciNoteSpan>[];
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final viewportContent = max(50.0, constraints.maxWidth - 40);
+        final fitZoom = totalTicks > 0
+            ? (viewportContent / totalTicks).clamp(0.05, 16.0)
+            : 1.0;
+        final effectiveZoom = _zoomScale ?? fitZoom;
+        final trackWidth = totalTicks > 0
+            ? max(viewportContent, totalTicks * effectiveZoom)
+            : viewportContent;
+        _lastTrackWidth = trackWidth;
+        _lastViewportWidth = constraints.maxWidth;
+        final plotWidth = max(10.0, trackWidth - sciPianoRollGutter);
+
+        void scrubFromRuler(Offset local) {
+          if (totalTicks <= 0) return;
+          final tick = (local.dx / trackWidth * totalTicks).round().clamp(
+            0,
+            totalTicks,
+          );
+          _seekScrub(tick, totalTicks);
+        }
+
+        void scrubFromRoll(Offset local) {
+          if (totalTicks <= 0) return;
+          final fraction = isWaveform
+              ? (local.dx / trackWidth).clamp(0.0, 1.0)
+              : ((local.dx - sciPianoRollGutter) / plotWidth).clamp(0.0, 1.0);
+          final tick = (fraction * totalTicks).round().clamp(0, totalTicks);
+          _seekScrub(tick, totalTicks);
+        }
+
+        final Widget plot;
+        if (isWaveform) {
+          plot = Container(
+            width: trackWidth,
+            height: 260,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(4),
+              border: Border.all(color: AgiTheme.egaBorder),
+            ),
+            child: Stack(
+              children: [
+                CustomPaint(
+                  key: const ValueKey('sciWaveform'),
+                  size: Size(trackWidth, 260),
+                  painter: SciWaveformPainter(sample: sample),
+                ),
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: RepaintBoundary(
+                      child: ValueListenableBuilder<SoundPlaybackPosition>(
+                        valueListenable: _positionNotifier,
+                        builder: (context, pos, _) => CustomPaint(
+                          painter: SciPlayheadPainter(
+                            currentTick: pos.currentTick,
+                            totalTicks: totalTicks,
+                            trackWidth: trackWidth,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          );
+        } else {
+          plot = Container(
+            width: trackWidth,
+            height: 276,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(4),
+              border: Border.all(color: AgiTheme.egaBorder),
+            ),
+            child: Stack(
+              children: [
+                CustomPaint(
+                  key: const ValueKey('sciPianoRoll'),
+                  size: Size(trackWidth, 276),
+                  painter: SciPianoRollPainter(
+                    spans: spans,
+                    cues: track?.cues ?? const [],
+                    loopTick: track?.loopTick,
+                    totalTicks: totalTicks,
+                    mutedChannels: _mutedChannels,
+                  ),
+                ),
+                Positioned(
+                  left: sciPianoRollGutter,
+                  top: 0,
+                  bottom: 0,
+                  width: plotWidth,
+                  child: IgnorePointer(
+                    child: RepaintBoundary(
+                      child: ValueListenableBuilder<SoundPlaybackPosition>(
+                        valueListenable: _positionNotifier,
+                        builder: (context, pos, _) => CustomPaint(
+                          painter: SciPlayheadPainter(
+                            currentTick: pos.currentTick,
+                            totalTicks: totalTicks,
+                            trackWidth: plotWidth,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          );
+        }
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (!isWaveform) _buildChannelLegend(spans),
+            Expanded(
+              child: SingleChildScrollView(
+                controller: _scrollController,
+                scrollDirection: Axis.horizontal,
+                child: Container(
+                  width: trackWidth + 40,
+                  padding: const EdgeInsets.all(20),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      GestureDetector(
+                        key: const ValueKey('sciTimeRuler'),
+                        behavior: HitTestBehavior.opaque,
+                        onTapDown: (d) => scrubFromRuler(d.localPosition),
+                        onHorizontalDragStart: (d) =>
+                            scrubFromRuler(d.localPosition),
+                        onHorizontalDragUpdate: (d) =>
+                            scrubFromRuler(d.localPosition),
+                        child: SizedBox(
+                          width: trackWidth,
+                          height: 28,
+                          child: RepaintBoundary(
+                            child:
+                                ValueListenableBuilder<SoundPlaybackPosition>(
+                                  valueListenable: _positionNotifier,
+                                  builder: (context, pos, _) => CustomPaint(
+                                    size: Size(trackWidth, 28),
+                                    painter: SciTimeRulerPainter(
+                                      totalTicks: totalTicks,
+                                      zoomScale: effectiveZoom,
+                                      currentTick: pos.currentTick,
+                                    ),
+                                  ),
+                                ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTapDown: (d) => scrubFromRoll(d.localPosition),
+                        onHorizontalDragStart: (d) =>
+                            scrubFromRoll(d.localPosition),
+                        onHorizontalDragUpdate: (d) =>
+                            scrubFromRoll(d.localPosition),
+                        child: plot,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildChannelLegend(List<SciNoteSpan> spans) {
+    final counts = <int, int>{};
+    for (final span in spans) {
+      counts[span.channel] = (counts[span.channel] ?? 0) + 1;
+    }
+    final channels = counts.keys.toList()..sort();
+    final canMute = _muteApplicable;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
+      child: Wrap(
+        spacing: 6,
+        runSpacing: 6,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          for (final channel in channels)
+            FilterChip(
+              avatar: CircleAvatar(
+                radius: 6,
+                backgroundColor: sciChannelColor(channel),
+              ),
+              label: Text(
+                _mutedChannels.contains(channel)
+                    ? 'CH ${channel + 1} • ${counts[channel]} muted'
+                    : 'CH ${channel + 1} • ${counts[channel]}',
+                style: const TextStyle(fontSize: 11),
+              ),
+              selected: _mutedChannels.contains(channel),
+              onSelected: canMute ? (_) => _toggleMute(channel) : null,
+            ),
+          if (_mutedChannels.isNotEmpty)
+            ActionChip(
+              label: const Text('All', style: TextStyle(fontSize: 11)),
+              onPressed: canMute
+                  ? () {
+                      _player.stop();
+                      _pendingStartTick = 0;
+                      _positionNotifier.value = SoundPlaybackPosition.zero;
+                      setState(() => _mutedChannels.clear());
+                    }
+                  : null,
+            ),
+          if (!canMute && channels.isNotEmpty)
+            const Text(
+              'Channel mute applies to AdLib and MT-32 renditions.',
+              style: TextStyle(fontSize: 11, color: AgiTheme.egaMuted),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _sectionTitle(String title) => Text(
+    title,
+    style: const TextStyle(
+      color: AgiTheme.egaCyan,
+      fontSize: 12,
+      fontWeight: FontWeight.bold,
+      letterSpacing: 1.0,
+    ),
+  );
 
   Widget _configOption(SciSoundConfig config, String? unavailableReason) {
     final selected = config == _selectedConfig;
@@ -934,8 +1497,8 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
     final color = unavailable
         ? AgiTheme.egaMuted
         : selected
-            ? AgiTheme.egaCyan
-            : AgiTheme.egaWhite;
+        ? AgiTheme.egaCyan
+        : AgiTheme.egaWhite;
     // Always tappable: unavailable options stay selectable (muted,
     // with their reason directly underneath) so the user can inspect
     // them; Play/Export gate on the selected config's reason instead.
@@ -981,13 +1544,396 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
               style: const TextStyle(fontSize: 11, color: AgiTheme.egaRed),
             ),
           ),
+        if (selected) _buildLegacySubmenu(config),
+      ],
+    );
+  }
+
+  Widget _buildLegacySubmenu(SciSoundConfig config) {
+    switch (config) {
+      case SciSoundConfig.legacyEnhanced:
+        return Padding(
+          padding: const EdgeInsets.only(left: 34, top: 4, bottom: 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                'Enhanced Waveform:',
+                style: TextStyle(color: AgiTheme.egaMuted, fontSize: 11),
+              ),
+              const SizedBox(height: 4),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF21262D),
+                  borderRadius: BorderRadius.circular(4),
+                  border: Border.all(color: AgiTheme.egaBorder),
+                ),
+                child: DropdownButtonHideUnderline(
+                  child: DropdownButton<WaveformType>(
+                    value: _waveform,
+                    isExpanded: true,
+                    dropdownColor: AgiTheme.egaCardSurface,
+                    style: const TextStyle(
+                      color: AgiTheme.egaAmber,
+                      fontSize: 12,
+                    ),
+                    items: const [
+                      DropdownMenuItem(
+                        value: WaveformType.pulseWidthModulation,
+                        child: Text('PWM Square Wave'),
+                      ),
+                      DropdownMenuItem(
+                        value: WaveformType.square,
+                        child: Text('Square Wave'),
+                      ),
+                      DropdownMenuItem(
+                        value: WaveformType.sawtooth,
+                        child: Text('Sawtooth Wave'),
+                      ),
+                      DropdownMenuItem(
+                        value: WaveformType.sine,
+                        child: Text('Sine Wave'),
+                      ),
+                      DropdownMenuItem(
+                        value: WaveformType.triangle,
+                        child: Text('Triangle Wave'),
+                      ),
+                    ],
+                    onChanged: (v) {
+                      if (v != null) {
+                        setState(() => _waveform = v);
+                        _applyLegacyLive();
+                      }
+                    },
+                  ),
+                ),
+              ),
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  const Text(
+                    'Reverb DSP: ',
+                    style: TextStyle(color: AgiTheme.egaMuted, fontSize: 11),
+                  ),
+                  const Spacer(),
+                  Switch(
+                    value: _enableReverb,
+                    activeThumbColor: AgiTheme.egaAmber,
+                    onChanged: (v) {
+                      setState(() => _enableReverb = v);
+                      _applyLegacyLive();
+                    },
+                  ),
+                ],
+              ),
+              if (_enableReverb)
+                Row(
+                  children: [
+                    const Text(
+                      'Wet Mix:',
+                      style: TextStyle(color: AgiTheme.egaMuted, fontSize: 10),
+                    ),
+                    Expanded(
+                      child: SliderTheme(
+                        data: SliderTheme.of(context).copyWith(
+                          trackHeight: 2,
+                          thumbShape: const RoundSliderThumbShape(
+                            enabledThumbRadius: 5,
+                          ),
+                        ),
+                        child: Slider(
+                          value: _reverbMix.clamp(0.05, 0.75),
+                          min: 0.05,
+                          max: 0.75,
+                          activeColor: AgiTheme.egaAmber,
+                          inactiveColor: AgiTheme.egaBorder,
+                          onChanged: (v) => setState(() => _reverbMix = v),
+                          onChangeEnd: (_) => _applyLegacyLive(),
+                        ),
+                      ),
+                    ),
+                    Text(
+                      '${(_reverbMix * 100).round()}%',
+                      style: const TextStyle(
+                        color: AgiTheme.egaMuted,
+                        fontSize: 10,
+                      ),
+                    ),
+                  ],
+                ),
+            ],
+          ),
+        );
+      case SciSoundConfig.legacyFm:
+        return Padding(
+          padding: const EdgeInsets.only(left: 34, top: 4, bottom: 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                'FM Preset:',
+                style: TextStyle(color: AgiTheme.egaMuted, fontSize: 11),
+              ),
+              const SizedBox(height: 4),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF21262D),
+                  borderRadius: BorderRadius.circular(4),
+                  border: Border.all(color: AgiTheme.egaBorder),
+                ),
+                child: DropdownButtonHideUnderline(
+                  child: DropdownButton<String>(
+                    value: agiFmPresetForId(_fmPresetId).id,
+                    isExpanded: true,
+                    dropdownColor: AgiTheme.egaCardSurface,
+                    style: const TextStyle(
+                      color: AgiTheme.egaAmber,
+                      fontSize: 12,
+                    ),
+                    items: kAgiFmPresets.map((preset) {
+                      return DropdownMenuItem<String>(
+                        value: preset.id,
+                        child: Text(preset.displayName),
+                      );
+                    }).toList(),
+                    onChanged: (v) {
+                      if (v != null) {
+                        setState(() => _fmPresetId = v);
+                        _applyLegacyLive();
+                      }
+                    },
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              _buildSciFmSlider(
+                label: 'FM Gain:',
+                value: _fmGain,
+                onChanged: (v) => setState(() => _fmGain = v),
+                onChangeEnd: (_) => _applyLegacyLive(),
+              ),
+              _buildSciFmSlider(
+                label: 'Noise Gain:',
+                value: _fmNoiseGain,
+                onChanged: (v) => setState(() => _fmNoiseGain = v),
+                onChangeEnd: (_) => _applyLegacyLive(),
+              ),
+              Row(
+                children: [
+                  const Text(
+                    'Noise:',
+                    style: TextStyle(color: AgiTheme.egaMuted, fontSize: 11),
+                  ),
+                  const Spacer(),
+                  DropdownButtonHideUnderline(
+                    child: DropdownButton<AgiFmNoiseSource>(
+                      value: _fmNoiseSource,
+                      dropdownColor: AgiTheme.egaCardSurface,
+                      style: const TextStyle(
+                        color: AgiTheme.egaAmber,
+                        fontSize: 11,
+                      ),
+                      items: const [
+                        DropdownMenuItem(
+                          value: AgiFmNoiseSource.tandy,
+                          child: Text('Tandy noise'),
+                        ),
+                        DropdownMenuItem(
+                          value: AgiFmNoiseSource.off,
+                          child: Text('Off'),
+                        ),
+                      ],
+                      onChanged: (v) {
+                        if (v != null) {
+                          setState(() => _fmNoiseSource = v);
+                          _applyLegacyLive();
+                        }
+                      },
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'Per-Voice (gain / pan):',
+                style: TextStyle(color: AgiTheme.egaMuted, fontSize: 11),
+              ),
+              for (var i = 0; i < 3; i++) _buildSciFmVoiceRow(i),
+            ],
+          ),
+        );
+      case SciSoundConfig.legacyTandy:
+        return Padding(
+          padding: const EdgeInsets.only(left: 34, top: 4, bottom: 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                'Per-Voice (gain / pan):',
+                style: TextStyle(color: AgiTheme.egaMuted, fontSize: 11),
+              ),
+              for (var i = 0; i < 3; i++) _buildSciFmVoiceRow(i),
+            ],
+          ),
+        );
+      case SciSoundConfig.legacyPcSpeaker:
+        return const Padding(
+          padding: EdgeInsets.only(left: 34, top: 4, bottom: 8),
+          child: Text(
+            'Single-channel mixdown — no per-voice controls.',
+            style: TextStyle(
+              color: AgiTheme.egaMuted,
+              fontSize: 11,
+              fontStyle: FontStyle.italic,
+            ),
+          ),
+        );
+      default:
+        return const SizedBox.shrink();
+    }
+  }
+
+  Widget _buildSciFmSlider({
+    required String label,
+    required double value,
+    required ValueChanged<double> onChanged,
+    ValueChanged<double>? onChangeEnd,
+  }) {
+    return Row(
+      children: [
+        Text(
+          label,
+          style: const TextStyle(color: AgiTheme.egaMuted, fontSize: 11),
+        ),
+        const SizedBox(width: 6),
+        Expanded(
+          child: SliderTheme(
+            data: SliderTheme.of(context).copyWith(
+              trackHeight: 2,
+              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 5),
+            ),
+            child: Slider(
+              value: value.clamp(0.0, 2.0),
+              min: 0.0,
+              max: 2.0,
+              activeColor: AgiTheme.egaAmber,
+              inactiveColor: AgiTheme.egaBorder,
+              onChanged: onChanged,
+              onChangeEnd: onChangeEnd,
+            ),
+          ),
+        ),
+        Text(
+          '${value.toStringAsFixed(2)}x',
+          style: const TextStyle(color: AgiTheme.egaMuted, fontSize: 10),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSciFmVoiceRow(int index) {
+    final pan = _voicePans[index];
+    final panLabel = pan < 0.34
+        ? 'L'
+        : pan > 0.66
+        ? 'R'
+        : 'C';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            SizedBox(
+              width: 24,
+              child: Text(
+                'V${index + 1}',
+                style: const TextStyle(
+                  color: AgiTheme.egaCyan,
+                  fontWeight: FontWeight.bold,
+                  fontSize: 11,
+                ),
+              ),
+            ),
+            Expanded(
+              child: SliderTheme(
+                data: SliderTheme.of(context).copyWith(
+                  trackHeight: 2,
+                  thumbShape: const RoundSliderThumbShape(
+                    enabledThumbRadius: 5,
+                  ),
+                ),
+                child: Slider(
+                  value: _voiceGains[index].clamp(0.0, 2.0),
+                  min: 0.0,
+                  max: 2.0,
+                  activeColor: AgiTheme.egaAmber,
+                  inactiveColor: AgiTheme.egaBorder,
+                  onChanged: (v) => setState(() => _voiceGains[index] = v),
+                  onChangeEnd: (_) => _applyLegacyLive(),
+                ),
+              ),
+            ),
+            Text(
+              '${_voiceGains[index].toStringAsFixed(2)}x',
+              style: const TextStyle(color: AgiTheme.egaMuted, fontSize: 10),
+            ),
+          ],
+        ),
+        Row(
+          children: [
+            const SizedBox(width: 24),
+            const Text(
+              'L',
+              style: TextStyle(fontSize: 10, color: AgiTheme.egaMuted),
+            ),
+            Expanded(
+              child: SliderTheme(
+                data: SliderTheme.of(context).copyWith(
+                  trackHeight: 2,
+                  thumbShape: const RoundSliderThumbShape(
+                    enabledThumbRadius: 5,
+                  ),
+                ),
+                child: Slider(
+                  value: pan.clamp(0.0, 1.0),
+                  min: 0.0,
+                  max: 1.0,
+                  activeColor: AgiTheme.egaAmber,
+                  inactiveColor: AgiTheme.egaBorder,
+                  onChanged: (v) => setState(() => _voicePans[index] = v),
+                  onChangeEnd: (_) => _applyLegacyLive(),
+                ),
+              ),
+            ),
+            const Text(
+              'R',
+              style: TextStyle(fontSize: 10, color: AgiTheme.egaMuted),
+            ),
+            const SizedBox(width: 4),
+            SizedBox(
+              width: 14,
+              child: Text(
+                panLabel,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: AgiTheme.egaCyan,
+                  fontWeight: FontWeight.bold,
+                  fontSize: 11,
+                ),
+              ),
+            ),
+          ],
+        ),
       ],
     );
   }
 
   Widget _sampleInfo(SciMidiSample sample) {
-    final seconds =
-        sample.isPlayable ? (sample.durationTicks / 60).toStringAsFixed(1) : '0.0';
+    final seconds = sample.isPlayable
+        ? (sample.durationTicks / 60).toStringAsFixed(1)
+        : '0.0';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -1002,35 +1948,31 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
   }
 
   Widget _trackInfoRow(String label, String value) => Padding(
-        padding: const EdgeInsets.only(bottom: 6),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            SizedBox(
-              width: 110,
-              child: Text(
-                label,
-                style: const TextStyle(fontSize: 12, color: AgiTheme.egaMuted),
-              ),
-            ),
-            Expanded(
-              child: Text(
-                value,
-                style:
-                    const TextStyle(fontSize: 12, color: AgiTheme.egaWhite),
-              ),
-            ),
-          ],
+    padding: const EdgeInsets.only(bottom: 6),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          width: 110,
+          child: Text(
+            label,
+            style: const TextStyle(fontSize: 12, color: AgiTheme.egaMuted),
+          ),
         ),
-      );
+        Expanded(
+          child: Text(
+            value,
+            style: const TextStyle(fontSize: 12, color: AgiTheme.egaWhite),
+          ),
+        ),
+      ],
+    ),
+  );
 
   Widget _trackInfo(SciMidiTrack track) {
-    final channels = track.events
-        .map((e) => e.channel)
-        .where((c) => c >= 0)
-        .toSet()
-        .toList()
-      ..sort();
+    final channels =
+        track.events.map((e) => e.channel).where((c) => c >= 0).toSet().toList()
+          ..sort();
     final seconds = (track.totalTicks / 60).toStringAsFixed(1);
     final format =
         '${track.soundFormat.name} / ${track.variant.name}'
@@ -1045,8 +1987,7 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
         _trackInfoRow('Channels', channels.join(', ')),
         _trackInfoRow('Cues', '${track.cues.length}'),
         _trackInfoRow('Loop tick', track.loopTick?.toString() ?? 'none'),
-        _trackInfoRow(
-            'Digital sample', track.hasDigitalSample ? 'yes' : 'no'),
+        _trackInfoRow('Digital sample', track.hasDigitalSample ? 'yes' : 'no'),
       ],
     );
   }

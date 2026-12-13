@@ -44,7 +44,10 @@ Directory makeVolumeDirForSounds(List<Uint8List> sounds) {
   var volOffset = 0;
   for (var i = 0; i < sounds.length; i++) {
     mbd.setUint16(
-        i * 6, (SciResourceType.sound.typeCode << 11) | (i + 1), Endian.little);
+      i * 6,
+      (SciResourceType.sound.typeCode << 11) | (i + 1),
+      Endian.little,
+    );
     mbd.setUint32(i * 6 + 2, volOffset, Endian.little);
     volOffset += 8 + sounds[i].length;
   }
@@ -56,7 +59,10 @@ Directory makeVolumeDirForSounds(List<Uint8List> sounds) {
   for (var i = 0; i < sounds.length; i++) {
     final soundBytes = sounds[i];
     vbd.setUint16(
-        at, (SciResourceType.sound.typeCode << 11) | (i + 1), Endian.little);
+      at,
+      (SciResourceType.sound.typeCode << 11) | (i + 1),
+      Endian.little,
+    );
     vbd.setUint16(at + 2, soundBytes.length + 4, Endian.little);
     vbd.setUint16(at + 4, soundBytes.length, Endian.little);
     vbd.setUint16(at + 6, 0, Endian.little);
@@ -79,7 +85,6 @@ const _configLabels = [
   'Legacy — Tandy 3-Voice + Noise',
   'Legacy — IBM PC Speaker',
   'Legacy — Enhanced (PWM)',
-  'Legacy — Enhanced + Reverb',
   'Legacy — FM Presets (OPL2)',
 ];
 
@@ -142,62 +147,73 @@ void main() {
       matching: find.byType(InkWell, skipOffstage: false),
     );
     return tester
-        .widget<Icon>(find.descendant(
-          of: inkWell,
-          matching: find.byType(Icon, skipOffstage: false),
-        ))
+        .widget<Icon>(
+          find.descendant(
+            of: inkWell,
+            matching: find.byType(Icon, skipOffstage: false),
+          ),
+        )
         .icon!;
   }
 
-  testWidgets('SciSoundBrowserScreen renders selector, configs, info, exports',
-      (tester) async {
-    tester.view.physicalSize = const Size(1280, 900);
-    tester.view.devicePixelRatio = 1.0;
-    addTearDown(() => tester.view.resetPhysicalSize());
+  testWidgets(
+    'SciSoundBrowserScreen renders selector, configs, info, exports',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() => tester.view.resetPhysicalSize());
 
-    await tester.pumpWidget(
-      UncontrolledProviderScope(
-        container: container,
-        child: MaterialApp(
-          theme: AgiTheme.darkTheme,
-          home: SciSoundBrowserScreen(
-            initialSoundNumber: 1,
-            soundPlayer: player,
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            theme: AgiTheme.darkTheme,
+            home: SciSoundBrowserScreen(
+              initialSoundNumber: 1,
+              soundPlayer: player,
+            ),
           ),
         ),
-      ),
-    );
-    await tester.pumpAndSettle();
+      );
+      await tester.pumpAndSettle();
 
-    expect(tester.takeException(), isNull);
+      expect(tester.takeException(), isNull);
 
-    // Sound selector shows the (only) sound number.
-    expect(find.text('SOUND 1'), findsOneWidget);
+      // Sound selector shows the (only) sound number.
+      expect(find.text('SOUND 1'), findsOneWidget);
 
-    // All ten configuration labels render (skipOffstage: the config
-    // list lives in a scroll view taller than the test viewport).
-    for (final label in _configLabels) {
-      expect(find.text(label, skipOffstage: false), findsOneWidget,
-          reason: label);
-    }
-    // Group subheadings render too.
-    for (final group in ['FM', 'SAMPLE', 'MT-32', 'LEGACY SYNTH']) {
-      expect(find.text(group, skipOffstage: false), findsOneWidget,
-          reason: group);
-    }
+      // All nine configuration labels render (skipOffstage: the config
+      // list lives in a scroll view taller than the test viewport).
+      for (final label in _configLabels) {
+        expect(
+          find.text(label, skipOffstage: false),
+          findsOneWidget,
+          reason: label,
+        );
+      }
+      // Group subheadings render too.
+      for (final group in ['FM', 'SAMPLE', 'MT-32', 'LEGACY SYNTH']) {
+        expect(
+          find.text(group, skipOffstage: false),
+          findsOneWidget,
+          reason: group,
+        );
+      }
 
-    // Track info shows the tick count (end of track at tick 70).
-    // Below the fold now; skipOffstage false keeps this a render check.
-    expect(find.text('Total ticks', skipOffstage: false), findsOneWidget);
-    expect(find.text('70', skipOffstage: false), findsOneWidget);
+      // Track info shows the tick count (end of track at tick 70).
+      // Below the fold now; skipOffstage false keeps this a render check.
+      expect(find.text('Total ticks', skipOffstage: false), findsOneWidget);
+      expect(find.text('70', skipOffstage: false), findsOneWidget);
 
-    // Export buttons exist.
-    expect(find.text('EXPORT WAV', skipOffstage: false), findsOneWidget);
-    expect(find.text('EXPORT MIDI', skipOffstage: false), findsOneWidget);
-  });
+      // Export buttons exist.
+      expect(find.text('EXPORT WAV', skipOffstage: false), findsOneWidget);
+      expect(find.text('EXPORT MIDI', skipOffstage: false), findsOneWidget);
+    },
+  );
 
-  testWidgets('unavailable AdLib config stays selectable with real reason',
-      (tester) async {
+  testWidgets('unavailable AdLib config stays selectable with real reason', (
+    tester,
+  ) async {
     await pumpBrowser(tester, initial: 1);
     expect(tester.takeException(), isNull);
 
@@ -209,8 +225,7 @@ void main() {
     // Move selection away, then back: the unavailable option must
     // still accept the tap (selection never auto-switches away).
     await tapConfig(tester, 'Legacy — Tandy 3-Voice + Noise');
-    expect(radioIconFor(tester, stereoLabel),
-        Icons.radio_button_unchecked);
+    expect(radioIconFor(tester, stereoLabel), Icons.radio_button_unchecked);
 
     await tapConfig(tester, stereoLabel);
     expect(radioIconFor(tester, stereoLabel), Icons.radio_button_checked);
@@ -225,16 +240,16 @@ void main() {
 
     // Play and Export WAV stay disabled for the unavailable config.
     final play = tester.widget<ElevatedButton>(
-        find.widgetWithText(ElevatedButton, 'Play', skipOffstage: false));
+      find.widgetWithText(ElevatedButton, 'Play', skipOffstage: false),
+    );
     expect(play.onPressed, isNull);
-    final wav = tester.widget<ElevatedButton>(find.widgetWithText(
-        ElevatedButton, 'EXPORT WAV',
-        skipOffstage: false));
+    final wav = tester.widget<ElevatedButton>(
+      find.widgetWithText(ElevatedButton, 'EXPORT WAV', skipOffstage: false),
+    );
     expect(wav.onPressed, isNull);
   });
 
-  testWidgets('config selection persists across sound change',
-      (tester) async {
+  testWidgets('config selection persists across sound change', (tester) async {
     final dir2 = makeVolumeDirForSounds([mt32Sound(), mt32Sound()]);
     final vol2 = SciVolumeManager.fromDirectory(dir2.path);
     addTearDown(() {
@@ -251,30 +266,34 @@ void main() {
     expect(find.text('SOUND 1'), findsOneWidget);
 
     await tapConfig(tester, 'MT-32 (Dart port)');
-    expect(radioIconFor(tester, 'MT-32 (Dart port)'),
-        Icons.radio_button_checked);
+    expect(
+      radioIconFor(tester, 'MT-32 (Dart port)'),
+      Icons.radio_button_checked,
+    );
 
     // Next-sound button: selection must not auto-switch.
     await tester.tap(find.byIcon(Icons.chevron_right));
     await tester.pumpAndSettle();
 
     expect(find.text('SOUND 2'), findsOneWidget);
-    expect(radioIconFor(tester, 'MT-32 (Dart port)'),
-        Icons.radio_button_checked);
     expect(
-        radioIconFor(tester,
-            'AdLib / Sound Blaster (OPL2 stereo — as in game)'),
-        Icons.radio_button_unchecked);
+      radioIconFor(tester, 'MT-32 (Dart port)'),
+      Icons.radio_button_checked,
+    );
+    expect(
+      radioIconFor(tester, 'AdLib / Sound Blaster (OPL2 stereo — as in game)'),
+      Icons.radio_button_unchecked,
+    );
   });
 
-  testWidgets('SciSoundBrowserScreen shows empty message without a game',
-      (tester) async {
+  testWidgets('SciSoundBrowserScreen shows empty message without a game', (
+    tester,
+  ) async {
     tester.view.physicalSize = const Size(1280, 900);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(() => tester.view.resetPhysicalSize());
 
-    container.read(launcherProvider.notifier).state =
-        const LauncherState();
+    container.read(launcherProvider.notifier).state = const LauncherState();
 
     await tester.pumpWidget(
       UncontrolledProviderScope(
@@ -289,5 +308,79 @@ void main() {
 
     expect(tester.takeException(), isNull);
     expect(find.text('No SCI game loaded'), findsOneWidget);
+  });
+
+  testWidgets('piano roll renders and ruler tap scrubs the readout', (
+    tester,
+  ) async {
+    await pumpBrowser(tester, initial: 1);
+    expect(tester.takeException(), isNull);
+
+    // Piano-roll canvas is present (default AdLib config, track parsed).
+    // The key sits on the CustomPaint itself.
+    final roll = find.byKey(const ValueKey('sciPianoRoll'));
+    expect(roll, findsOneWidget);
+    expect(tester.widget(roll), isA<CustomPaint>());
+
+    // Tick readout starts at zero.
+    expect(find.textContaining('Tick: 0 / 70'), findsOneWidget);
+
+    // Tap at 3/4 width of the ruler: readout moves to a non-zero tick.
+    final ruler = find.byKey(const ValueKey('sciTimeRuler'));
+    final box = tester.getSize(ruler);
+    final origin = tester.getTopLeft(ruler);
+    await tester.tapAt(origin + Offset(box.width * 0.75, box.height / 2));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('Tick: 0 / 70'), findsNothing);
+    expect(find.textContaining('Tick:'), findsOneWidget);
+    final readout = tester.widget<Text>(find.textContaining('Tick:'));
+    final match = RegExp(r'Tick: (\d+) / 70').firstMatch(readout.data!);
+    expect(match, isNotNull);
+    expect(int.parse(match!.group(1)!), greaterThan(0));
+  });
+
+  testWidgets('Enhanced submenu shows waveform and reverb controls', (
+    tester,
+  ) async {
+    await pumpBrowser(tester, initial: 1);
+    expect(tester.takeException(), isNull);
+
+    await tapConfig(tester, 'Legacy — Enhanced (PWM)');
+    expect(find.text('PWM Square Wave'), findsOneWidget);
+    expect(find.text('Reverb DSP: '), findsOneWidget);
+    expect(
+      find.text('Legacy — Enhanced + Reverb', skipOffstage: false),
+      findsNothing,
+    );
+  });
+
+  testWidgets('FM submenu shows the default preset dropdown', (tester) async {
+    await pumpBrowser(tester, initial: 1);
+    expect(tester.takeException(), isNull);
+
+    await tapConfig(tester, 'Legacy — FM Presets (OPL2)');
+    // Default preset id is neutralKeys -> 'Neutral Keys'.
+    expect(find.textContaining('Neutral Keys'), findsWidgets);
+    expect(find.text('FM Preset:'), findsOneWidget);
+  });
+
+  testWidgets('channel chip renders with count and toggles muted', (
+    tester,
+  ) async {
+    await pumpBrowser(tester, initial: 1);
+    expect(tester.takeException(), isNull);
+
+    // Synthetic sound: one note on channel 1 (0-based) -> 'CH 2'.
+    final chip = find.textContaining('CH 2');
+    expect(chip, findsOneWidget);
+    expect(find.textContaining('muted'), findsNothing);
+
+    await tester.tap(chip);
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('muted'), findsOneWidget);
+    // 'All' reset chip appears while any channel is muted.
+    expect(find.text('All'), findsOneWidget);
   });
 }
