@@ -195,6 +195,14 @@ class AgiGameEngine extends ChangeNotifier implements AgiInterpreterDelegate, Si
   @override
   void handleMouseClick(ui.Offset playfieldPos) {}
 
+  // AGI has no press/release distinction (clicks are handled by the
+  // playfield widget's canvas-tap path); both are no-ops.
+  @override
+  void handleMouseDown(ui.Offset playfieldPos) {}
+
+  @override
+  void handleMouseUp(ui.Offset playfieldPos) {}
+
   @override
   void handleMouseMove(ui.Offset playfieldPos) {}
 

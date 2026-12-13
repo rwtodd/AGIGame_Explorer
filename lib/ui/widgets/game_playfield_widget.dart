@@ -344,6 +344,14 @@ class _GamePlayfieldWidgetState extends State<GamePlayfieldWidget> {
           }
         }
 
+        Offset toNative(Offset local) {
+          final profile = widget.displayProfile ?? _session.displayProfile;
+          return Offset(
+            local.dx / playfieldWidth * profile.width,
+            local.dy / playfieldHeight * profile.height,
+          );
+        }
+
         return Center(
           child: SizedBox(
             width: playfieldWidth,
@@ -378,6 +386,11 @@ class _GamePlayfieldWidgetState extends State<GamePlayfieldWidget> {
                 }
               },
               child: GestureDetector(
+              onTapDown: (details) {
+                if (playfieldWidth > 0 && playfieldHeight > 0) {
+                  _session.handleMouseDown(toNative(details.localPosition));
+                }
+              },
               onTapUp: (details) {
                 if (playfieldWidth > 0 && playfieldHeight > 0) {
                   final agi = _agiEngine;
@@ -470,7 +483,7 @@ class _GamePlayfieldWidgetState extends State<GamePlayfieldWidget> {
                     widget.onCanvasTap!(Offset(agiX, agiY));
                   }
 
-                  _session.handleMouseClick(Offset(screenX, screenY));
+                  _session.handleMouseUp(Offset(screenX, screenY));
                 }
               },
               child: Container(

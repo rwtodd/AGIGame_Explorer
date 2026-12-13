@@ -143,6 +143,19 @@ abstract class SierraGameSession implements Listenable {
   /// Dispatches a mouse click on the playfield (in native coordinates).
   void handleMouseClick(ui.Offset playfieldPos);
 
+  /// Dispatches a mouse-button press (native coordinates). Default
+  /// no-op; sessions whose input model distinguishes press from
+  /// release (SCI dialog buttons track until release) override both
+  /// this and [handleMouseUp].
+  void handleMouseDown(ui.Offset playfieldPos) {}
+
+  /// Dispatches a mouse-button release (native coordinates). The
+  /// default forwards to [handleMouseClick], preserving
+  /// click-on-release behavior for sessions (AGI) that only model
+  /// complete clicks.
+  void handleMouseUp(ui.Offset playfieldPos) =>
+      handleMouseClick(playfieldPos);
+
   /// Updates the playfield mouse position (native coordinates). Default no-op.
   void handleMouseMove(ui.Offset playfieldPos) {}
 

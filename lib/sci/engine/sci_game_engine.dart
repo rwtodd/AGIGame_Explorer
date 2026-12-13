@@ -904,8 +904,17 @@ class SciGameEngine extends ChangeNotifier implements SierraGameSession {
     kernel.mouseY = playfieldPos.dy.round();
   }
 
+  /// Synthetic full click: press + release back to back. Real
+  /// pointer input arrives via [handleMouseDown]/[handleMouseUp];
+  /// this fused form is what tests and programmatic callers use.
   @override
   void handleMouseClick(ui.Offset playfieldPos) {
+    handleMouseDown(playfieldPos);
+    handleMouseUp(playfieldPos);
+  }
+
+  @override
+  void handleMouseDown(ui.Offset playfieldPos) {
     final x = playfieldPos.dx.round();
     final y = playfieldPos.dy.round();
     kernel.mouseX = x;
@@ -937,6 +946,20 @@ class SciGameEngine extends ChangeNotifier implements SierraGameSession {
           'menus=${kernel.menuBar.menus.length} '
           'windows=${kernel.windowManager.windowStack.length})');
     }
+  }
+
+  /// Posts the release half of a click. SCI dialog controls
+  /// (DButton::track in the system scripts) poll GetEvent until a
+  /// mouseRelease arrives and only then activate — without this
+  /// event, dialog buttons highlight but never take effect.
+  @override
+  void handleMouseUp(ui.Offset playfieldPos) {
+    final x = playfieldPos.dx.round();
+    final y = playfieldPos.dy.round();
+    kernel.mouseX = x;
+    kernel.mouseY = y;
+    kernel.postMouseEvent(SciEventType.mouseRelease, x, y);
+    tick();
   }
 
   void _hitTestWindows(int x, int y) {
