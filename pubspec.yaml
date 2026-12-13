@@ -18,6 +18,14 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # of the product and file versions while build-number is used as the build suffix.
 version: 1.0.0+1
 
+# Pub workspace: standalone synth packages live under packages/ (see
+# doc/mt32_opl_dart_libraries_plan.md). Members carry
+# `resolution: workspace` and their own pubspec/LICENSE so each can
+# later move to its own repository unchanged.
+workspace:
+  - packages/opl2
+  - packages/mt32emu_dart
+
 environment:
   sdk: ^3.13.0
 

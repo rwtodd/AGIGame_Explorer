@@ -1,0 +1,16 @@
+name: mt32emu_dart
+description: >-
+  Pure-Dart port of munt's libmt32emu (Roland MT-32 / CM-32L / LAPC-I
+  emulation), LGPL-2.1-or-later. No Flutter or dart:io dependency in
+  the core; runs in any isolate. ROM images are user-supplied and are
+  never bundled with this package.
+version: 0.1.0
+publish_to: none
+resolution: workspace
+
+environment:
+  sdk: ^3.13.0
+
+dev_dependencies:
+  test: ^1.31.1
+  lints: ^6.0.0

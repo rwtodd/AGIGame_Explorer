@@ -32,3 +32,17 @@ jobs:
 
       - name: Test (reference-game tests skip without game data)
         run: flutter test
+
+      # Workspace packages are pure Dart and test standalone; the root
+      # workspace `flutter pub get` above already resolved them.
+      - name: Analyze + test packages/opl2
+        working-directory: packages/opl2
+        run: |
+          dart analyze
+          dart test
+
+      - name: Analyze + test packages/mt32emu_dart
+        working-directory: packages/mt32emu_dart
+        run: |
+          dart analyze
+          dart test

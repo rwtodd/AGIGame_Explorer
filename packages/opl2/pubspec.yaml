@@ -1,0 +1,14 @@
+name: opl2
+description: >-
+  Pure-Dart, clean-room Yamaha YM3812 (OPL2/AdLib) register-level
+  emulation core. No Flutter or dart:io dependency; runs in any isolate.
+version: 0.1.0
+publish_to: none
+resolution: workspace
+
+environment:
+  sdk: ^3.13.0
+
+dev_dependencies:
+  test: ^1.31.1
+  lints: ^6.0.0
