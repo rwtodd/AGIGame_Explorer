@@ -237,6 +237,7 @@ class SciKernel {
   int mouseY = 0;
 
   List<PlayfieldActorSprite> currentSprites = [];
+  List<SciReg> currentCast = [];
   int gameIsRestarting = 0;
   VoidCallback? onRestartGameRequested;
   VoidCallback? onSaveGameRequested;
@@ -678,6 +679,7 @@ class SciKernel {
   void reset() {
     currentPic = null;
     currentSprites.clear();
+    currentCast = const [];
     eventQueue.clear();
     mouseX = 0;
     mouseY = 0;
@@ -1839,6 +1841,7 @@ class SciKernel {
     onAnimate?.call(castList);
 
     if (castList.isNull || castList.offset == 0) {
+      currentCast = const [];
       if (picNotValid != 0) {
         picNotValid = 0;
         onDrawPic?.call(currentPic?.picNumber ?? 0, 0);
@@ -1857,6 +1860,7 @@ class SciKernel {
     }
 
     if (list == null) {
+      currentCast = const [];
       if (picNotValid != 0) {
         picNotValid = 0;
         onDrawPic?.call(currentPic?.picNumber ?? 0, 0);
@@ -1866,6 +1870,7 @@ class SciKernel {
 
     final cycle = (argc >= 2) ? argv[1].toUint16() != 0 : true;
     final actors = vm.segManager.listElements(list);
+    currentCast = List.unmodifiable(actors);
 
     if (cycle && selectors.doit >= 0) {
       for (final actorReg in actors) {

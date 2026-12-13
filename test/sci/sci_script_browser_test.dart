@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_agigame/sci/engine/sci_seg_manager.dart';
 import 'package:flutter_agigame/sci/loader/volume.dart';
 import 'package:flutter_agigame/ui/screens/browsers/sci_script_browser_screen.dart';
 
@@ -146,6 +147,38 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Script 0'), findsWidgets);
+    });
+
+    testWidgets('initialObjectOffset deep-links to the object in Disassembly',
+        (tester) async {
+      tester.view.physicalSize = const Size(1920, 1080);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() => tester.view.resetPhysicalSize());
+
+      final script0 =
+          SciSegManager(volumeManager: vm).instantiateScript(0, vm);
+      final pq = script0.objects.values
+          .firstWhere((o) => o.nameString == 'PQ');
+      expect(pq.pos.offset, greaterThan(0));
+
+      await tester.pumpWidget(
+        ProviderScope(
+          child: MaterialApp(
+            home: SciScriptBrowserScreen(
+              initialScriptNumber: 0,
+              initialObjectOffset: pq.pos.offset,
+              volumeManager: vm,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // _jumpToAddress switches to the Disassembly tab (index 1) only when
+      // the address is found.
+      final tabBar = tester.widget<TabBar>(find.byType(TabBar));
+      expect(tabBar.controller!.index, 1);
+      expect(find.textContaining('not found in script'), findsNothing);
     });
   });
 }

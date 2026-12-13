@@ -9,10 +9,194 @@ import 'package:flutter_agigame/audio/opl/sci_adlib_patch.dart';
 import 'package:flutter_agigame/audio/opl/sci_adlib_pcm_source.dart';
 import 'package:flutter_agigame/audio/opl/sci_adlib_renderer.dart';
 import 'package:flutter_agigame/sci/engine/sci_game_engine.dart';
+import 'package:flutter_agigame/sci/engine/sci_seg_manager.dart';
+import 'package:flutter_agigame/sci/engine/sci_selectors.dart';
 import 'package:flutter_agigame/sci/engine/sci_sound.dart';
+import 'package:flutter_agigame/sci/engine/sci_types.dart';
+import 'package:flutter_agigame/sci/script/sci_object.dart';
 import 'package:flutter_agigame/ui/core/theme.dart';
 import 'package:flutter_agigame/ui/screens/browsers/sci_script_browser_screen.dart';
 import 'package:flutter_agigame/ui/widgets/renderer_diagnostics.dart';
+
+/// One row of the inspector Objects tab: a live SCI object with the
+/// script-browser location its definition can be jumped to, if any.
+final class SciLiveObjectRow {
+  final SciReg pos;
+  final String name;
+  final String className;
+
+  /// `CLASS`, `INSTANCE`, or `CLONE` (from [SciObject.isClass]/[SciObject.isClone]).
+  final String kind;
+  final bool inCast;
+  final int? scriptNumber;
+  final int? jumpOffset;
+  final int? view;
+  final int? loop;
+  final int? cel;
+
+  const SciLiveObjectRow({
+    required this.pos,
+    required this.name,
+    required this.className,
+    required this.kind,
+    required this.inCast,
+    this.scriptNumber,
+    this.jumpOffset,
+    this.view,
+    this.loop,
+    this.cel,
+  });
+
+  bool get tappable => scriptNumber != null && jumpOffset != null;
+
+  String get scriptLabel => kind == 'CLONE'
+      ? 'clone of $className'
+      : scriptNumber != null
+          ? 'Script $scriptNumber'
+          : 'no script';
+}
+
+/// A titled group of [SciLiveObjectRow]s in the all-live-objects section.
+final class SciLiveObjectGroup {
+  final String title;
+  final List<SciLiveObjectRow> rows;
+
+  const SciLiveObjectGroup({required this.title, required this.rows});
+}
+
+/// Resolved contents of the inspector Objects tab.
+final class SciLiveObjectsModel {
+  final List<SciLiveObjectRow> castRows;
+  final List<SciLiveObjectGroup> groups;
+
+  const SciLiveObjectsModel({required this.castRows, required this.groups});
+
+  int get liveCount => groups.fold(0, (sum, g) => sum + g.rows.length);
+}
+
+SciObject? _resolveSpeciesObject(SciSegManager segManager, SciObject obj) {
+  final species = obj.species;
+  if (species.isNull) return null;
+  if (species.isPointer) return segManager.getObject(species);
+  return segManager.getClass(species.toUint16());
+}
+
+/// Builds the Objects-tab rows from [segManager] and the current cast
+/// registers [castRegs]. Pure resolution (no script loading): [filter]
+/// matches object or class names case-insensitively when non-empty.
+SciLiveObjectsModel buildSciLiveObjectRows(
+  SciSegManager segManager,
+  List<SciReg> castRegs, {
+  SciSelectors? selectors,
+  String filter = '',
+}) {
+  final query = filter.trim().toLowerCase();
+  final castKeys = <String>{
+    for (final r in castRegs) '${r.segment}:${r.offset}',
+  };
+
+  String classNameFor(SciObject obj) {
+    final cls = _resolveSpeciesObject(segManager, obj);
+    if (cls != null) {
+      final n = cls.nameString;
+      if (n != null && n.isNotEmpty) return n;
+      return segManager.getObjectName(cls.pos);
+    }
+    final sp = obj.species;
+    return 'obj@${sp.segment}:${sp.offset}';
+  }
+
+  SciLiveObjectRow rowFor(SciObject obj) {
+    final className = classNameFor(obj);
+    final kind = obj.isClone
+        ? 'CLONE'
+        : obj.isClass
+            ? 'CLASS'
+            : 'INSTANCE';
+    int? scriptNumber;
+    int? jumpOffset;
+    if (obj.isClone) {
+      // Clones live in clone segment; jump to their class definition.
+      final cls = _resolveSpeciesObject(segManager, obj);
+      final target = cls ?? obj;
+      scriptNumber = segManager.loadedScripts[target.pos.segment]?.scriptNumber;
+      if (scriptNumber != null) jumpOffset = target.pos.offset;
+    } else {
+      scriptNumber = segManager.loadedScripts[obj.pos.segment]?.scriptNumber;
+      if (scriptNumber != null) jumpOffset = obj.pos.offset;
+    }
+    int? view;
+    int? loop;
+    int? cel;
+    if (selectors != null &&
+        selectors.view >= 0 &&
+        obj.locateVarSelector(segManager, selectors.view) >= 0) {
+      view = obj.getProp(segManager, selectors.view).toUint16();
+      loop = selectors.loop >= 0
+          ? obj.getProp(segManager, selectors.loop).toUint16()
+          : 0;
+      cel = selectors.cel >= 0
+          ? obj.getProp(segManager, selectors.cel).toUint16()
+          : 0;
+    }
+    return SciLiveObjectRow(
+      pos: obj.pos,
+      name: segManager.getObjectName(obj.pos),
+      className: className,
+      kind: kind,
+      inCast: castKeys.contains('${obj.pos.segment}:${obj.pos.offset}'),
+      scriptNumber: scriptNumber,
+      jumpOffset: jumpOffset,
+      view: view,
+      loop: loop,
+      cel: cel,
+    );
+  }
+
+  bool matches(SciLiveObjectRow row) =>
+      query.isEmpty ||
+      row.name.toLowerCase().contains(query) ||
+      row.className.toLowerCase().contains(query);
+
+  final castRows = <SciLiveObjectRow>[
+    for (final reg in castRegs)
+      () {
+        final obj = segManager.getObject(reg);
+        if (obj != null) return rowFor(obj);
+        final sp = reg;
+        return SciLiveObjectRow(
+          pos: reg,
+          name: 'obj@${reg.segment}:${reg.offset}',
+          className: 'obj@${sp.segment}:${sp.offset}',
+          kind: 'INSTANCE',
+          inCast: true,
+        );
+      }(),
+  ].where(matches).toList();
+
+  int byName(SciLiveObjectRow a, SciLiveObjectRow b) {
+    final c = a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    return c != 0 ? c : a.pos.offset.compareTo(b.pos.offset);
+  }
+
+  final scripts = segManager.loadedScripts.values.toList()
+    ..sort((a, b) => a.scriptNumber.compareTo(b.scriptNumber));
+  final groups = <SciLiveObjectGroup>[
+    for (final script in scripts)
+      SciLiveObjectGroup(
+        title: 'Script ${script.scriptNumber}',
+        rows: script.objects.values.map(rowFor).where(matches).toList()
+          ..sort(byName),
+      ),
+    SciLiveObjectGroup(
+      title: 'Clones',
+      rows: segManager.clones.values.map(rowFor).where(matches).toList()
+        ..sort(byName),
+    ),
+  ].where((g) => g.rows.isNotEmpty).toList();
+
+  return SciLiveObjectsModel(castRows: castRows, groups: groups);
+}
 
 /// Modal diagnostic inspector for SCI0 game execution.
 ///
@@ -150,6 +334,7 @@ class _SciDebugInspectorDialogState extends State<SciDebugInspectorDialog>
     with SingleTickerProviderStateMixin {
   late final TabController _tabController;
   final TextEditingController _logFilterController = TextEditingController();
+  final TextEditingController _objectFilterController = TextEditingController();
 
   _AudioSnapshot? _audioSnapshot;
   int _audioSideIndex = 0;
@@ -161,7 +346,7 @@ class _SciDebugInspectorDialogState extends State<SciDebugInspectorDialog>
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 4, vsync: this);
+    _tabController = TabController(length: 5, vsync: this);
     widget.engine.addListener(_onEngineUpdate);
     _audioSnapshot = _captureAudioSnapshot();
   }
@@ -175,6 +360,7 @@ class _SciDebugInspectorDialogState extends State<SciDebugInspectorDialog>
     _auditionPlayer = null;
     _tabController.dispose();
     _logFilterController.dispose();
+    _objectFilterController.dispose();
     super.dispose();
   }
 
@@ -339,6 +525,11 @@ class _SciDebugInspectorDialogState extends State<SciDebugInspectorDialog>
                     icon: Icon(Icons.graphic_eq, size: 16),
                     text: 'Audio',
                   ),
+                  Tab(
+                    icon: const Icon(Icons.widgets_outlined, size: 16),
+                    text:
+                        'Objects (${engine.segManager.loadedScripts.values.fold<int>(0, (s, sc) => s + sc.objects.length) + engine.segManager.clones.length})',
+                  ),
                 ],
               ),
             ),
@@ -352,6 +543,7 @@ class _SciDebugInspectorDialogState extends State<SciDebugInspectorDialog>
                   _buildActorsTab(engine),
                   _buildKernelLogsTab(engine),
                   _buildAudioTab(),
+                  _buildObjectsTab(engine),
                 ],
               ),
             ),
@@ -668,14 +860,18 @@ class _SciDebugInspectorDialogState extends State<SciDebugInspectorDialog>
       child: Row(
         children: [
           Text(label, style: const TextStyle(color: AgiTheme.egaMuted, fontSize: 11)),
-          const Spacer(),
-          Text(
-            val,
-            style: const TextStyle(
-              color: AgiTheme.egaWhite,
-              fontFamily: 'Courier',
-              fontWeight: FontWeight.bold,
-              fontSize: 11,
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              val,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.right,
+              style: const TextStyle(
+                color: AgiTheme.egaWhite,
+                fontFamily: 'Courier',
+                fontWeight: FontWeight.bold,
+                fontSize: 11,
+              ),
             ),
           ),
         ],
@@ -760,6 +956,223 @@ class _SciDebugInspectorDialogState extends State<SciDebugInspectorDialog>
           ),
         );
       },
+    );
+  }
+
+  Widget _buildObjectsTab(SciGameEngine engine) {
+    final model = buildSciLiveObjectRows(
+      engine.segManager,
+      engine.kernel.currentCast,
+      selectors: engine.selectors,
+      filter: _objectFilterController.text,
+    );
+    return Padding(
+      padding: const EdgeInsets.all(12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            height: 32,
+            child: TextField(
+              controller: _objectFilterController,
+              onChanged: (_) => setState(() {}),
+              style: const TextStyle(
+                color: AgiTheme.egaWhite,
+                fontFamily: 'Courier',
+                fontSize: 12,
+              ),
+              decoration: InputDecoration(
+                hintText: 'Filter by object or class name...',
+                hintStyle: const TextStyle(color: AgiTheme.egaMuted, fontSize: 12),
+                prefixIcon: const Icon(Icons.search, color: AgiTheme.egaMuted, size: 16),
+                contentPadding: EdgeInsets.zero,
+                filled: true,
+                fillColor: const Color(0xFF131926),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(4),
+                  borderSide: const BorderSide(color: AgiTheme.egaBorder),
+                ),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(4),
+                  borderSide: const BorderSide(color: AgiTheme.egaBorder),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Expanded(
+            child: ListView(
+              padding: EdgeInsets.zero,
+              children: [
+                _buildObjectsSectionHeader(
+                    'ON SCREEN (CAST) (${model.castRows.length})'),
+                if (model.castRows.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 4),
+                    child: Text(
+                      'No objects on screen.',
+                      style: TextStyle(
+                          color: AgiTheme.egaMuted,
+                          fontFamily: 'Courier',
+                          fontSize: 11),
+                    ),
+                  )
+                else
+                  for (final row in model.castRows) _buildLiveObjectRow(row, true),
+                const SizedBox(height: 12),
+                _buildObjectsSectionHeader(
+                    'ALL LIVE OBJECTS (${model.liveCount})'),
+                if (model.groups.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 4),
+                    child: Text(
+                      'No live objects.',
+                      style: TextStyle(
+                          color: AgiTheme.egaMuted,
+                          fontFamily: 'Courier',
+                          fontSize: 11),
+                    ),
+                  )
+                else
+                  for (final group in model.groups) ...[
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8, bottom: 4),
+                      child: Text(
+                        '${group.title} (${group.rows.length})',
+                        style: const TextStyle(
+                          color: AgiTheme.egaCyan,
+                          fontFamily: 'Courier',
+                          fontSize: 11,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
+                    for (final row in group.rows) _buildLiveObjectRow(row, false),
+                  ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildObjectsSectionHeader(String title) {
+    return Text(
+      title,
+      style: const TextStyle(
+        color: AgiTheme.egaAmber,
+        fontFamily: 'Courier',
+        fontSize: 12,
+        fontWeight: FontWeight.bold,
+      ),
+    );
+  }
+
+  Widget _buildLiveObjectRow(SciLiveObjectRow row, bool showView) {
+    final muted = !row.tappable;
+    final nameColor = muted ? AgiTheme.egaMuted : AgiTheme.egaWhite;
+    return InkWell(
+      onTap: row.tappable
+          ? () {
+              Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => SciScriptBrowserScreen(
+                    initialScriptNumber: row.scriptNumber,
+                    initialObjectOffset: row.jumpOffset,
+                    volumeManager: widget.engine.volumeManager,
+                  ),
+                ),
+              );
+            }
+          : null,
+      child: Container(
+        margin: const EdgeInsets.only(bottom: 4),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: const Color(0xFF131926),
+          borderRadius: BorderRadius.circular(4),
+          border: Border.all(color: AgiTheme.egaBorder),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                row.name,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: nameColor,
+                  fontFamily: 'Courier',
+                  fontSize: 12,
+                  fontWeight: FontWeight.bold,
+                  decoration:
+                      row.tappable ? TextDecoration.underline : null,
+                ),
+              ),
+            ),
+            Flexible(
+              child: Text(
+                'of ${row.className}',
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                    color: AgiTheme.egaMuted, fontFamily: 'Courier', fontSize: 11),
+              ),
+            ),
+            const SizedBox(width: 8),
+            _liveObjectBadge(row.kind,
+                row.kind == 'CLASS'
+                    ? AgiTheme.egaMagenta
+                    : row.kind == 'CLONE'
+                        ? AgiTheme.egaAmber
+                        : AgiTheme.egaCyan),
+            if (row.inCast) ...[
+              const SizedBox(width: 6),
+              _liveObjectBadge('CAST', AgiTheme.egaGreen),
+            ],
+            const SizedBox(width: 8),
+            Flexible(
+              child: Text(
+                row.scriptLabel,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: row.tappable ? AgiTheme.egaCyan : AgiTheme.egaMuted,
+                  fontFamily: 'Courier',
+                  fontSize: 11,
+                ),
+              ),
+            ),
+            if (showView && row.view != null) ...[
+              const SizedBox(width: 8),
+              Text(
+                'V${row.view}:L${row.loop}:C${row.cel}',
+                style: const TextStyle(
+                    color: AgiTheme.egaMuted,
+                    fontFamily: 'Courier',
+                    fontSize: 11),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _liveObjectBadge(String label, Color color) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+      decoration: BoxDecoration(
+        color: color,
+        borderRadius: BorderRadius.circular(3),
+      ),
+      child: Text(
+        label,
+        style: const TextStyle(
+          color: Colors.black,
+          fontFamily: 'Courier',
+          fontSize: 10,
+          fontWeight: FontWeight.bold,
+        ),
+      ),
     );
   }
 

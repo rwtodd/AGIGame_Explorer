@@ -22,11 +22,13 @@ import 'package:flutter_agigame/ui/screens/browsers/view_browser_screen.dart';
 
 class SciScriptBrowserScreen extends ConsumerStatefulWidget {
   final int? initialScriptNumber;
+  final int? initialObjectOffset;
   final SciVolumeManager? volumeManager;
 
   const SciScriptBrowserScreen({
     super.key,
     this.initialScriptNumber,
+    this.initialObjectOffset,
     this.volumeManager,
   });
 
@@ -112,6 +114,7 @@ class _SciScriptBrowserScreenState
 
   int? _highlightedLineIndex;
   Timer? _highlightTimer;
+  bool _pendingInitialObjectJump = false;
 
   // Cached shared environments for symbol decoding
   SciSegManager? _segManager;
@@ -142,6 +145,8 @@ class _SciScriptBrowserScreenState
     } else if (present.isNotEmpty) {
       _selectedScriptNumber = present.first;
     }
+
+    _pendingInitialObjectJump = widget.initialObjectOffset != null;
 
     if (present.isNotEmpty) {
       _loadScript(_selectedScriptNumber);
@@ -280,6 +285,21 @@ class _SciScriptBrowserScreenState
         _symbols = cached.symbols;
         _isLoading = false;
       });
+
+      if (restoreHistory == null &&
+          _pendingInitialObjectJump &&
+          widget.initialObjectOffset != null &&
+          (widget.initialScriptNumber == null ||
+              scriptNum == widget.initialScriptNumber)) {
+        _pendingInitialObjectJump = false;
+        final offset = widget.initialObjectOffset!;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _jumpToAddress(offset);
+          });
+        });
+      }
 
       if (restoreHistory != null) {
         _tabController.animateTo(restoreHistory.tabIndex);
