@@ -520,77 +520,8 @@ class SciKernel {
     return record.patch;
   }
 
-  ({SciMt32Patch? patch, String? reason}) _loadMt32Patch(SciVolumeManager vol) {
-    final entry = vol.resourceMap.find(SciResourceType.patch, 1);
-    if (entry != null) {
-      final Uint8List bytes;
-      try {
-        bytes = vol.getResource(SciResourceType.patch, 1);
-      } catch (e) {
-        return (patch: null, reason: 'patch.001 could not be read: $e');
-      }
-      final kind = SciMt32Patch.classify(bytes);
-      if (kind == SciMt32PatchKind.gm) {
-        return (
-          patch: null,
-          reason: 'patch.001 is an MT-32-to-GM patch (unsupported)'
-        );
-      }
-      if (kind == SciMt32PatchKind.unknown) {
-        return (
-          patch: null,
-          reason: 'patch.001 has unrecognized MT-32 format'
-        );
-      }
-      final base = vol.gameDirectory.split('/').last.toLowerCase();
-      final swapped = base.contains('kings-quest-4') ||
-          base.contains('lsl-2') ||
-          vol.isEarlySci0;
-      try {
-        return (
-          patch: SciMt32Patch.parse(bytes, lcdTextsSwapped: swapped),
-          reason: null
-        );
-      } on FormatException catch (e) {
-        return (patch: null, reason: 'patch.001 could not be parsed: ${e.message}');
-      }
-    }
-    // No patch.001 resource: try a loose MT32.DRV in the game
-    // directory (case-insensitive scan).
-    final drv = _findMt32Drv(vol.gameDirectory);
-    if (drv != null) {
-      try {
-        final bytes = drv.readAsBytesSync();
-        return (patch: SciMt32Patch.parseDriverData(bytes), reason: null);
-      } on FormatException catch (e) {
-        return (patch: null, reason: 'MT32.DRV could not be parsed: ${e.message}');
-      } catch (e) {
-        return (patch: null, reason: 'MT32.DRV could not be read: $e');
-      }
-    }
-    return (
-      patch: null,
-      reason: 'No MT-32 patch (patch.001 / MT32.DRV) in game data'
-    );
-  }
-
-  /// Loose MT32.DRV lookup: case-insensitive scan of [gameDirectory].
-  File? _findMt32Drv(String gameDirectory) {
-    if (gameDirectory.isEmpty) return null;
-    final dir = Directory(gameDirectory);
-    if (!dir.existsSync()) return null;
-    try {
-      for (final entity in dir.listSync()) {
-        if (entity is! File) continue;
-        if (entity.path.split('/').last.toLowerCase() == 'mt32.drv') {
-          return entity;
-        }
-      }
-    } catch (_) {
-      return null;
-    }
-    return null;
-  }
+  ({SciMt32Patch? patch, String? reason}) _loadMt32Patch(SciVolumeManager vol) =>
+      sciLoadMt32Patch(vol);
 
   /// Returns the shared MT-32 session {synth, driver, patch},
   /// creating it on first use (and only then).

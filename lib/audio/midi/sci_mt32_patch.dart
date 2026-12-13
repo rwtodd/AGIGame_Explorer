@@ -14,7 +14,11 @@
 // synthesis; `sci_mt32_sysex.dart` turns a parsed patch into the
 // initialization sequence the FFI layer (Stage M2) will feed to `playSysex`.
 
+import 'dart:io';
 import 'dart:typed_data';
+
+import 'package:flutter_agigame/sci/loader/resource_type.dart';
+import 'package:flutter_agigame/sci/loader/volume.dart';
 
 /// Size of one LCD text field (before/after/goodbye), in bytes.
 const int kSciMt32LcdSize = 20;
@@ -652,4 +656,85 @@ final class SciMt32Patch {
     final b = data[offset] & 0xFF;
     return b >= 128 ? b - 256 : b;
   }
+}
+
+/// Loads the MT-32 patch for volume [vol]: the `patch.001` resource
+/// first (structurally classified, with the KQ4/LSL2/early-SCI0
+/// `lcdTextsSwapped` heuristic), else a loose `MT32.DRV` file found
+/// by case-insensitive scan of the game directory.
+///
+/// Returns the parsed patch (with a null reason) on success, or a
+/// null patch with a human-readable reason. This mirrors the
+/// kernel's historical `_loadMt32Patch`/`_findMt32Drv` exactly,
+/// including the reason strings; failures never throw.
+({SciMt32Patch? patch, String? reason}) sciLoadMt32Patch(SciVolumeManager vol) {
+  final entry = vol.resourceMap.find(SciResourceType.patch, 1);
+  if (entry != null) {
+    final Uint8List bytes;
+    try {
+      bytes = vol.getResource(SciResourceType.patch, 1);
+    } catch (e) {
+      return (patch: null, reason: 'patch.001 could not be read: $e');
+    }
+    final kind = SciMt32Patch.classify(bytes);
+    if (kind == SciMt32PatchKind.gm) {
+      return (
+        patch: null,
+        reason: 'patch.001 is an MT-32-to-GM patch (unsupported)'
+      );
+    }
+    if (kind == SciMt32PatchKind.unknown) {
+      return (
+        patch: null,
+        reason: 'patch.001 has unrecognized MT-32 format'
+      );
+    }
+    final base = vol.gameDirectory.split('/').last.toLowerCase();
+    final swapped = base.contains('kings-quest-4') ||
+        base.contains('lsl-2') ||
+        vol.isEarlySci0;
+    try {
+      return (
+        patch: SciMt32Patch.parse(bytes, lcdTextsSwapped: swapped),
+        reason: null
+      );
+    } on FormatException catch (e) {
+      return (patch: null, reason: 'patch.001 could not be parsed: ${e.message}');
+    }
+  }
+  // No patch.001 resource: try a loose MT32.DRV in the game
+  // directory (case-insensitive scan).
+  final drv = _findMt32Drv(vol.gameDirectory);
+  if (drv != null) {
+    try {
+      final bytes = drv.readAsBytesSync();
+      return (patch: SciMt32Patch.parseDriverData(bytes), reason: null);
+    } on FormatException catch (e) {
+      return (patch: null, reason: 'MT32.DRV could not be parsed: ${e.message}');
+    } catch (e) {
+      return (patch: null, reason: 'MT32.DRV could not be read: $e');
+    }
+  }
+  return (
+    patch: null,
+    reason: 'No MT-32 patch (patch.001 / MT32.DRV) in game data'
+  );
+}
+
+/// Loose MT32.DRV lookup: case-insensitive scan of [gameDirectory].
+File? _findMt32Drv(String gameDirectory) {
+  if (gameDirectory.isEmpty) return null;
+  final dir = Directory(gameDirectory);
+  if (!dir.existsSync()) return null;
+  try {
+    for (final entity in dir.listSync()) {
+      if (entity is! File) continue;
+      if (entity.path.split('/').last.toLowerCase() == 'mt32.drv') {
+        return entity;
+      }
+    }
+  } catch (_) {
+    return null;
+  }
+  return null;
 }
