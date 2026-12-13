@@ -6,6 +6,7 @@ import 'package:flutter_agigame/ui/core/theme.dart';
 import 'package:flutter_agigame/ui/models/user_settings.dart';
 import 'package:flutter_agigame/ui/providers/game_launcher_provider.dart';
 import 'package:flutter_agigame/ui/providers/settings_provider.dart';
+import 'package:flutter_agigame/ui/screens/browsers/agi_room_browser_screen.dart';
 import 'package:flutter_agigame/ui/screens/browsers/cursor_browser_screen.dart';
 import 'package:flutter_agigame/ui/screens/browsers/font_browser_screen.dart';
 import 'package:flutter_agigame/ui/screens/browsers/logic_browser_screen.dart';
@@ -808,6 +809,19 @@ class _LauncherScreenState extends ConsumerState<LauncherScreen> {
                             info.maxAnimatedObjects.toString(),
                             Icons.directions_run,
                             AgiTheme.egaGreen,
+                          ),
+                          _buildMetricTile(
+                            'ROOM Explorer',
+                            'MAP',
+                            Icons.map_outlined,
+                            AgiTheme.egaCyan,
+                            onTap: () {
+                              Navigator.of(context).push(
+                                MaterialPageRoute(
+                                  builder: (_) => const AgiRoomBrowserScreen(),
+                                ),
+                              );
+                            },
                           ),
                           _buildMetricTile(
                             'Container Format',
