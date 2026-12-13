@@ -10,7 +10,7 @@ import 'package:test/test.dart';
 // Fakes for the Synth/Poly/Part/Partial slices TVA touches. The synth's
 // system parameters live in a real MemParams buffer, exactly as upstream
 // reads mt32ram.system.
-class FakeSynth implements SynthContext {
+class FakeSynth extends SynthContext {
   @override
   final SystemParam system;
   final ControlROMFeatureSet features = ControlROMFeatureSet();
@@ -28,7 +28,7 @@ class FakeSynth implements SynthContext {
   int nextTvpJitter() => 0;
 }
 
-class FakePoly implements PolyContext {
+class FakePoly extends PolyContext {
   int key = 60;
   int velocity = 64;
   bool sustain = true;
@@ -41,7 +41,7 @@ class FakePoly implements PolyContext {
   bool canSustain() => sustain;
 }
 
-class FakePart implements PartContext {
+class FakePart extends PartContext {
   final FakeSynth synth;
   final PatchTemp patchTemp;
   int volume;

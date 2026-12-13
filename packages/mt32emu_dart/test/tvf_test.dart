@@ -23,7 +23,7 @@ import 'package:mt32emu_dart/src/tva.dart';
 import 'package:mt32emu_dart/src/tvf.dart';
 import 'package:test/test.dart';
 
-class _FakeSynth implements SynthContext {
+class _FakeSynth extends SynthContext {
   _FakeSynth({this.quirkTVFBaseCutoffLimit = false});
 
   bool quirkTVFBaseCutoffLimit;
@@ -46,7 +46,7 @@ class _FakeSynth implements SynthContext {
   int nextTvpJitter() => 0;
 }
 
-class _FakePoly implements PolyContext {
+class _FakePoly extends PolyContext {
   _FakePoly({this.key = 60, this.sustain = true});
 
   int key;

@@ -24,7 +24,7 @@ import 'package:test/test.dart';
 /// Scripted SynthContext stub. Jitter is returned from [jitterScript]
 /// cyclically (or always 0 when the script is empty), standing in for
 /// the port's per-instance PRNG replacing upstream libc rand() & 3.
-class FakeSynth implements SynthContext {
+class FakeSynth extends SynthContext {
   @override
   final SystemParam system = SystemParam(Uint8List(SystemParam.size), 0);
 
@@ -52,7 +52,7 @@ class FakeSynth implements SynthContext {
   }
 }
 
-class FakePoly implements PolyContext {
+class FakePoly extends PolyContext {
   int key;
   int velocity;
   FakePoly(this.key, this.velocity);
@@ -67,7 +67,7 @@ class FakePoly implements PolyContext {
   bool canSustain() => true;
 }
 
-class FakePart implements PartContext {
+class FakePart extends PartContext {
   final FakeSynth synth;
   int pitchBend = 0;
   int modulation = 0;
