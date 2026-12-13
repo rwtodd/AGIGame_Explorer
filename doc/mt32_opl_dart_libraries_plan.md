@@ -1,0 +1,236 @@
+# Dart MT-32 (LGPL) + OPL2 library plan
+
+Status: approved 2026-12-08. Goal: persist this plan, then implement
+Phases 0–3, committing after each phase.
+
+## Goal
+
+Two standalone, pure-Dart synth packages under `packages/`, built
+repo-ready from day one so each can later move to its own GitHub repo
+as a history-preserving lift:
+
+1. **`mt32emu_dart`** — an LGPL-2.1-or-later Dart port of munt's
+   mt32emu, with a general-purpose API (usable by a tracker/synth GUI,
+   not just this app). It becomes flutter_agigame's MT-32 sound option
+   and replaces the FFI backend after a soak period (Phase 5).
+2. **`opl2`** — the existing clean-room YM3812 core extracted as its
+   own package; the SCI AdLib driver/patch layer stays in the app.
+
+Both cores are synchronous, instance-independent, and free of
+`dart:io`/Flutter imports so they can run in any isolate; each
+package also ships an optional isolate facade using
+ownership-transferred buffers (Phase 4).
+
+## Grounding
+
+- The FFI surface is small and well-fenced: 16 C functions bound in
+  `lib/audio/midi/mt32emu_ffi.dart`, but the app-facing contract is
+  just `Mt32EmuSynth` — `open(...)`, `sendShortMessage`/`sendSysEx`/
+  `sendSysExNow`, `nativeSampleRate`, `renderInt16`, `dispose` —
+  behind the frozen `SciMt32MessageSink`/`SierraMidiDevice`
+  interfaces, so a Dart synth drops in without touching
+  `sci_mt32_driver.dart` or `sci_mt32_pcm_source.dart`. Render
+  contract: native 32000 Hz stereo interleaved Int16, 1024-frame
+  blocks split at absolute-tick event frames, no timestamp API
+  (queued MIDI takes effect in emulated time), queue size 8192 with
+  counted (not thrown) drops.
+- Munt is pinned at 2.8.4 (`tool/build_mt32emu.sh`), macOS-only build
+  today; the Windows DLL is still M5-open in
+  `doc/sci_mt32_implementation_plan.md` — a pure-Dart port closes
+  that gap for free. That doc already did the LGPL-port legal
+  analysis (port = derivative, must stay LGPL, separate package
+  workable, §6a source/relink route for AOT).
+- Upstream license verified: mt32emu source headers are
+  LGPL-2.1-or-later (the GPL `COPYING.txt` in the tree is the text
+  the LGPL incorporates). ROMs stay user-supplied, never in
+  git/tests — unchanged policy.
+- OPL extraction is nearly free: `lib/audio/opl/opl2_chip.dart` +
+  `opl_debug_snapshot.dart` are generic, depend only on
+  `dart:math`/`dart:typed_data`, all state is per-instance, and
+  `test/audio/opl2_chip_test.dart` (32 direct-chip tests) moves with
+  them. Coupling is confined to the loader tail of
+  `sci_adlib_patch.dart` and the driver/renderer/pcm-source SCI
+  layer, which stays app-side behind the existing `OplRegisterSink`
+  seam. Fixed native rate 49716 Hz, mono `generate(Int16List, int)`.
+- There is no isolate usage anywhere in `lib/` today. All audio runs
+  on the main isolate: `StreamingPcmPlayer`'s 25 ms timer drives
+  `PcmSource.renderInto` synchronously into sinks that silence-pad
+  on underrun. The natural boundary is therefore: player + OS sinks
+  stay on main; the `PcmSource` implementation (track, driver,
+  chip/synth, resampler) moves to a worker.
+- Dart supports the requested handoff: `TransferableTypedData` sends
+  in constant time and invalidates the sender's copy (creation is
+  one O(n) copy; there is no shared-memory typed array in pure
+  Dart). At 44.1 kHz stereo that's a 4 KB block per 1024 frames;
+  control traffic is sparse (whole track + patch bank once per
+  sound, then volume/seek-class messages).
+- Repo is currently unlicensed with no multi-package precedent; CI
+  is one macOS job (`flutter pub get` → `dart analyze` →
+  `flutter test`). Audio test culture: deterministic synthetic
+  renders with byte-identical/RMS/peak/pitch assertions, golden
+  register traces, corpus tests that skip without
+  `reference_games/`; root `.flac` files are manual listening
+  oracles, never CI-compared.
+
+## Key decisions
+
+- **Two packages, no shared third package.** Each is self-contained
+  (own `pubspec.yaml`, `LICENSE`, `README`, `CHANGELOG`, tests) so
+  extraction later is `git filter-repo`/`subtree` on one directory.
+  The isolate protocol is a documented convention duplicated per
+  package (~100 lines), not a dependency. Root uses a pub workspace
+  so path deps resolve in one `pub get`; packages start
+  `publish_to: none`.
+- **Port from the pinned munt 2.8.4 tarball, not master**, so the
+  existing FFI build is an exact behavioral oracle throughout the
+  port. The FFI backend is deleted only after the Dart port passes
+  differential tests and a listening soak.
+- **Fidelity target is perceptual, not bit-exact.** Munt renders in
+  C++ `float`; Dart has only `double`, so sample-exact output is
+  unattainable. The gate is differential metrics (per-note
+  RMS/peak/correlation vs the FFI oracle) plus determinism within
+  the Dart implementation. This matches the OPL core's existing
+  "musical/register-level fidelity" posture.
+- **General API first, SCI adapter second.** `mt32emu_dart` knows
+  nothing of SCI: ROMs enter as bytes (file loading, if any, lives
+  in a separate `io.dart` export so the core stays
+  platform-neutral), MIDI enters as packed short messages and whole
+  F0..F7 SysEx, audio leaves via `render(Int16List, frames)` at the
+  native 32 kHz rate. The app keeps its own resampling and track
+  dispatch. V1 deliberately excludes float rendering and arbitrary
+  output rates (munt's internal SRC is a later phase);
+  tracker-relevant extras that are cheap once the Synth is ported —
+  ROM identification/version, active partial count, LCD display
+  text — are in scope as read-only queries.
+- **Isolate = optional facade, not a core requirement.** Cores stay
+  plain synchronous classes (a tracker with its own audio thread
+  uses them directly). The facade (`Mt32SynthIsolate`,
+  `Opl2Isolate`, exported from each package's `isolate.dart`) spawns
+  a worker, transfers ROM/init payloads once via
+  `TransferableTypedData`, accepts frame-stamped control messages,
+  and returns PCM blocks by ownership transfer with 2–4 blocks in
+  flight against the host's lookahead. Events carry absolute frame
+  stamps and the worker splits renders at event frames, preserving
+  today's sample-position dispatch.
+- **Licenses:** `mt32emu_dart` is LGPL-2.1-or-later with munt
+  copyright notices retained per file. `opl2` is clean-room;
+  license is the owner's choice (recommendation: BSD-3-Clause or
+  MIT, decided in Phase 0); it does not force a license on the
+  (still unlicensed) app.
+
+## Steps
+
+**Phase 0 — Packaging skeleton.** Create `packages/opl2/` and
+`packages/mt32emu_dart/` shells: pubspecs (SDK `^3.13.0` to match
+root), licenses, READMEs, `analysis_options.yaml`; root pub
+workspace + path deps; CI gains per-package `dart pub get` /
+`dart analyze` / `dart test` steps. Record the munt 2.8.4 source
+under `reference_docs/` (gitignored) as the porting reference.
+Exit gate: empty packages analyze and test green in CI locally.
+
+**Phase 1 — Extract `opl2`.** Move `opl2_chip.dart` +
+`opl_debug_snapshot.dart` verbatim (rename only the intra-package
+import), plus the `OplRegisterSink` interface and its chip adapter
+out of `sci_adlib_driver.dart`. Convert `opl2_chip_test.dart` from
+`flutter_test` to `package:test` and move it into the package so
+`dart test` runs standalone. App's SCI layer (patch parser types,
+driver, renderer, pcm source) stays, importing `package:opl2`;
+split the `sci_adlib_patch.dart` loader tail
+(`sciLoadAdlibBank`/`sciReadAdlDrvFile`) out of the pure-parser
+portion only if the move requires it. Exit gate: package's 32 tests
+pass via `dart test`; app's existing AdLib renderer/driver/corpus
+tests pass unchanged (byte-identical renders prove no drift).
+
+**Phase 2 — MT-32 differential oracle harness.** In
+`packages/mt32emu_dart/tool/` (test-only, may use the FFI build), a
+harness that feeds an identical MIDI/SysEx script (synthetic notes,
+program changes, pitch bend, a Sierra-style patch dump built from
+synthetic bytes) to FFI munt and to the Dart synth, rendering both
+at 32 kHz and reporting per-segment RMS error, peak error, and
+correlation. ROM-dependent tests skip (never fail) when ROMs are
+absent, following the existing `MT32EMU_ROM_DIR` convention. Exit
+gate: harness reproduces identity (FFI vs FFI = zero error) and is
+wired as a skipped-by-default package test.
+
+**Phase 3 — Port mt32emu in dependency order**, each step landing
+with unit tests and, where audible, a harness checkpoint:
+
+1. ROM structures & identification (`ROMInfo`, control/PCM ROM
+   parsing, MT-32 vs CM-32L detection, version strings) — testable
+   with synthetic ROM images, no audio.
+2. Internal tables and structure definitions (timbre/patch/rhythm
+   layouts, memory map).
+3. MIDI queue semantics (8192-deep, counted drops) if needed beyond
+   the packed-message entry points.
+4. LA32 synthesis core: wave generator, ramp, TVA/TVF (incl. the
+   analog-filter path at DIGITAL_ONLY behavior), `Partial`,
+   `Poly`, `Part`, `PartialManager`.
+5. `Synth` top level: part assignment, SysEx handling (incl.
+   `playSysexNow` bypass semantics), master tuning/volume, reverb
+   model.
+6. Bit16s renderer + public `Mt32Synth` API (`open` from ROM bytes,
+   message entry, `render`, `renderedSampleCount`,
+   `nativeSampleRate`, state queries, idempotent `dispose` with
+   `StateError`-after-dispose to match current semantics).
+
+Exit gates per step: harness error within agreed tolerance for
+single partial → single note → polyphony → SysEx-reprogrammed
+timbre → full synthetic track; deterministic byte-identical
+re-renders within Dart.
+
+**Phase 4 — Performance gate, then isolate facades** (outside the
+current goal scope; recorded for completeness). AOT benchmarks of
+worst-case render cost; then the isolate facades in both packages
+with sample-exact isolate-vs-inline tests.
+
+**Phase 5 — Integrate into flutter_agigame; deprecate FFI.**
+Kernel MT-32 session gains a backend choice (Dart synth default,
+FFI selectable for A/B during soak); retarget SCI/MT-32 tests;
+after soak, remove `mt32emu_ffi.dart` and `tool/build_mt32emu.sh`
+(the `ffi` pub dependency stays — OS audio sinks use `dart:ffi`).
+
+**Phase 6 — Extraction readiness.** Bare-directory build/test
+verification, `dart pub publish --dry-run`, example programs per
+package; GitHub split whenever directed.
+
+## Validation plan
+
+- Per package: `dart analyze` + `dart test` inside `packages/opl2`
+  and `packages/mt32emu_dart`; app per AGENTS.md §3
+  (`dart analyze`, `flutter test test/sci/` for SCI audio changes,
+  full `flutter test` when shared audio plumbing moves). CI
+  updated to run all of these.
+- Behavior preservation: OPL move gated on existing byte-identical
+  render tests; MT-32 gated on the Phase 2 differential harness +
+  existing SCI corpus non-silence tests + manual FLAC A/B listening
+  before FFI removal.
+- No ROM or game bytes in any new test fixture; ROM-gated tests
+  skip in CI exactly as today.
+
+## Risks / open questions
+
+- **Dart render throughput** for 32-partial LA synthesis is
+  unproven — Phase 4 gate before any app-integration commitment.
+- **Float-vs-double drift** in envelopes/filter may make some
+  timbres measurably off-oracle; tolerances may need per-feature
+  tuning.
+- **LGPL §6 in an AOT app binary**: shipping the Dart port inside
+  flutter_agigame requires the corresponding-source/relink
+  provisions; the separate LGPL package is the mechanism.
+- `TransferableTypedData` is transfer, not sharing: each PCM block
+  is copied once at creation. A shared native ring buffer is out of
+  scope for the pure-Dart packages.
+- Open defaults: `opl2` license (BSD-3/MIT), package names
+  (`mt32emu_dart`, `opl2`), arbitrary-rate/float MT-32 rendering
+  excluded from V1.
+
+## Sources
+
+- Dart `TransferableTypedData` API:
+  https://api.dart.dev/stable/latest/dart-isolate/TransferableTypedData-class.html
+- Dart `Isolate` API:
+  https://api.dart.dev/stable/latest/dart-isolate/Isolate-class.html
+- munt mt32emu README:
+  https://raw.githubusercontent.com/munt/munt/master/mt32emu/README.md
+- mt32emu.h (LGPL-2.1-or-later header):
+  https://raw.githubusercontent.com/munt/munt/master/mt32emu/src/mt32emu.h
