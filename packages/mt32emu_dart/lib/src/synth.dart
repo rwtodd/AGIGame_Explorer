@@ -15,9 +15,10 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 //
 // Pure-Dart port of Synth.h / Synth.cpp from munt libmt32emu 2.8.4.
-// INTEGER + DIGITAL_ONLY ONLY: no float renderer, no analog LPF modes,
-// no sample-rate conversion. Setters for unsupported modes throw
-// ArgumentError. The upstream Extensions class becomes plain Synth
+// Integer and float renderers and every AnalogOutputMode are wired
+// through the Analog port; sample-rate conversion lives in
+// SampleRateConverter (upstream Synth has no output-samplerate
+// setter). The upstream Extensions class becomes plain Synth
 // fields. dumpSysexBank/loadSysexFile are DEFERRED (not stubbed): the
 // bit-exact SysexBankBuilder is a separate follow-up. NO parseStream
 // (separate file). NO VersionTagging (printInfo omitted). Monitor
@@ -29,6 +30,7 @@
 import 'dart:math' show Random;
 import 'dart:typed_data';
 
+import 'analog.dart';
 import 'breverb_model.dart';
 import 'display.dart';
 import 'enumerations.dart';
@@ -584,6 +586,14 @@ void muteSampleBuffer(Int16List? buffer, int len, [int offset = 0]) {
   }
 }
 
+/// Port of `Synth::muteSampleBuffer` for float buffers (Synth.h).
+void muteFloatSampleBuffer(Float32List? buffer, int len, [int offset = 0]) {
+  if (buffer == null) return;
+  for (var i = 0; i < len; i++) {
+    buffer[offset + i] = 0.0;
+  }
+}
+
 /// Port of `DACOutputStreams<Bit16s>` (Synth.h). Fields are nullable
 /// Int16Lists; null means "skip this stream".
 class DacOutputStreams {
@@ -617,9 +627,8 @@ final class NoteVelocityStruct {
   String toString() => 'NoteVelocityStruct(key: $key, velocity: $velocity)';
 }
 
-/// Port of upstream `Synth` (Synth.h / Synth.cpp), integer renderer
-/// and DIGITAL_ONLY analog path only. Upstream's `Extensions` helper
-/// becomes plain fields on this class.
+/// Port of upstream `Synth` (Synth.h / Synth.cpp). Upstream's
+/// `Extensions` helper becomes plain fields on this class.
 class Synth implements SynthContext {
   // ----- Implementation fields (Synth.h) -----
 
@@ -683,6 +692,15 @@ class Synth implements SynthContext {
 
   _Renderer? _renderer;
 
+  // Analog stage created by open() (upstream `analog`); null while
+  // closed. Gains set before open() are re-applied at open().
+  Analog? _analog;
+
+  // Renderer type actually in effect since open() (upstream picks
+  // RendererImpl<IntSample|FloatSample> at open from the selected
+  // type; selectRendererType after open takes effect at next open).
+  RendererType _activeRendererType = RendererType.bit16s;
+
   // ----- Extensions fields (upstream class Extensions) -----
   RendererType _selectedRendererType = RendererType.bit16s;
   int _masterTunePitchDelta = 0; // Bit32s upstream
@@ -713,8 +731,6 @@ class Synth implements SynthContext {
   int _reverbLevelOverride = 255;
   int _fineTuneOverride = 255;
 
-  SamplerateConversionQuality _samplerateConversionQuality =
-      SamplerateConversionQuality.good;
   AnalogOutputMode _analogOutputMode = AnalogOutputMode.digitalOnly;
 
   final Random _tvpJitterRandom;
@@ -882,21 +898,39 @@ class Synth implements SynthContext {
     return checksum & 0x7F; // Bit8u truncation
   }
 
-  /// Upstream `getStereoOutputSampleRate(AnalogOutputMode)`: rates are
-  /// {32000, 32000, 48000, 96000}. This port only renders digital-only
-  /// at 32000; other modes throw ArgumentError.
-  static int getStereoOutputSampleRateForMode(AnalogOutputMode mode) {
-    if (mode != AnalogOutputMode.digitalOnly) {
-      throw ArgumentError.value(
-        mode,
-        'analogOutputMode',
-        'only digitalOnly is supported',
-      );
+  /// Port of `Synth::convertSample(float)` (Synth.h): float output
+  /// samples are normalised to unity, so scale by 32768 and clip.
+  /// The `Bit32s(sample * 32768.0f)` cast truncates toward zero.
+  static int convertSampleToInt(double sample) =>
+      clipSampleEx((sample * 32768.0).toInt());
+
+  /// Port of `Synth::convertSample(Bit16s)` (Synth.h).
+  static double convertSampleToFloat(int sample) => sample / 32768.0;
+
+  /// Port of `Synth::getStereoOutputSampleRate(AnalogOutputMode)`
+  /// (Synth.cpp `SAMPLE_RATES` table): {32000, 32000, 48000, 96000}
+  /// in [AnalogOutputMode] declaration order.
+  static int stereoOutputSampleRateForMode(AnalogOutputMode mode) {
+    switch (mode) {
+      case AnalogOutputMode.digitalOnly:
+      case AnalogOutputMode.coarse:
+        return mt32emuSampleRate;
+      case AnalogOutputMode.accurate:
+        return mt32emuSampleRate * 3 ~/ 2;
+      case AnalogOutputMode.oversampled:
+        return mt32emuSampleRate * 3;
     }
-    return mt32emuSampleRate;
   }
 
-  int getStereoOutputSampleRate() => mt32emuSampleRate;
+  /// Alias of [stereoOutputSampleRateForMode] under the upstream
+  /// `getStereoOutputSampleRate(mode)` spelling.
+  static int getStereoOutputSampleRateForMode(AnalogOutputMode mode) =>
+      stereoOutputSampleRateForMode(mode);
+
+  /// Port of `Synth::getStereoOutputSampleRate()` (Synth.cpp):
+  /// the analog stage rate once open, else the native rate.
+  int getStereoOutputSampleRate() =>
+      _analog?.getOutputSampleRate() ?? mt32emuSampleRate;
 
   // ----- Property setters/getters (Synth.h / Synth.cpp) -----
 
@@ -980,6 +1014,7 @@ class Synth implements SynthContext {
   void setOutputGain(double newOutputGain) {
     if (newOutputGain < 0.0) newOutputGain = -newOutputGain;
     _outputGain = newOutputGain;
+    _analog?.setSynthOutputGain(newOutputGain);
   }
 
   double getOutputGain() => _outputGain;
@@ -987,23 +1022,13 @@ class Synth implements SynthContext {
   void setReverbOutputGain(double newReverbOutputGain) {
     if (newReverbOutputGain < 0.0) newReverbOutputGain = -newReverbOutputGain;
     _reverbOutputGain = newReverbOutputGain;
+    _analog?.setReverbOutputGain(
+      newReverbOutputGain,
+      isMT32ReverbCompatibilityMode(),
+    );
   }
 
   double getReverbOutputGain() => _reverbOutputGain;
-
-  // Integer gain factors for the DIGITAL_ONLY analog path (Analog.cpp
-  // getIntOutputGain): clamp to 256.0, scale by 256, truncate.
-  int get _synthGainInt {
-    final g = _outputGain > 256.0 ? 256.0 : _outputGain;
-    return (g * 256.0).toInt();
-  }
-
-  int get _reverbGainInt {
-    var actual = _reverbOutputGain;
-    if (!isMT32ReverbCompatibilityMode()) actual *= 0.68;
-    final g = actual > 256.0 ? 256.0 : actual;
-    return (g * 256.0).toInt();
-  }
 
   void setMasterVolumeOverride(int volumeOverride) {
     _masterVolumeOverride = volumeOverride & 0xFF; // Bit8u
@@ -1079,36 +1104,25 @@ class Synth implements SynthContext {
     _nicePartialMixing = enabled;
   }
 
+  /// Port of `Synth::selectRendererType` (Synth.cpp): records the
+  /// selection only; it takes effect at the next [open] (upstream
+  /// constructs the partials, analog stage and renderer there).
   void selectRendererType(RendererType newRendererType) {
-    if (newRendererType != RendererType.bit16s) {
-      throw ArgumentError.value(
-        newRendererType,
-        'rendererType',
-        'only bit16s (integer) renderer is supported',
-      );
-    }
     _selectedRendererType = newRendererType;
   }
 
+  @override
   RendererType getSelectedRendererType() => _selectedRendererType;
 
-  void setStereoOutputSamplerate(int rate) {
-    if (rate == 0) return; // Upstream: no-op sentinel.
-    throw ArgumentError.value(
-      rate,
-      'rate',
-      'sample-rate conversion is not supported',
-    );
-  }
+  // NOTE: upstream Synth has no setStereoOutputSamplerate and no
+  // setSamplerateConversionQuality (the conversion quality is a
+  // SampleRateConverter constructor parameter), so the Phase 3
+  // stored-only stubs were removed. Rate conversion lives in
+  // SampleRateConverter.
 
-  int getActualStereoOutputSamplerate() => mt32emuSampleRate;
-
-  void setSamplerateConversionQuality(SamplerateConversionQuality q) {
-    _samplerateConversionQuality = q;
-  }
-
-  SamplerateConversionQuality getSamplerateConversionQuality() =>
-      _samplerateConversionQuality;
+  /// Actual stereo output rate: the analog stage rate when open,
+  /// else the native rate (upstream `getStereoOutputSampleRate`).
+  int getActualStereoOutputSamplerate() => getStereoOutputSampleRate();
 
   AnalogOutputMode getAnalogOutputMode() => _analogOutputMode;
 
@@ -1283,10 +1297,17 @@ class Synth implements SynthContext {
 
   void _initReverbModels(bool mt32CompatibleMode) {
     for (var mode = 0; mode <= 3; mode++) {
-      final model = BReverbModel.createBReverbModel(
-        ReverbMode.values[mode],
-        mt32CompatibleMode,
-      );
+      // Upstream instantiates BReverbModelImpl<FloatSample> for the
+      // float renderer and the int impl otherwise.
+      final model = _activeRendererType == RendererType.float
+          ? BReverbModel.createBReverbModelFloat(
+              ReverbMode.values[mode],
+              mt32CompatibleMode,
+            )
+          : BReverbModel.createBReverbModel(
+              ReverbMode.values[mode],
+              mt32CompatibleMode,
+            );
       _reverbModels[mode] = model;
       if (_preallocatedReverbMemory) model.open();
     }
@@ -1309,22 +1330,18 @@ class Synth implements SynthContext {
     _soundGroupNames = names;
   }
 
-  /// Port of `Synth::open` (Synth.cpp), DIGITAL_ONLY / BIT16S only.
-  /// Non-digital-only [analogOutputMode] throws ArgumentError.
+  /// Port of `Synth::open` (Synth.cpp). Every [AnalogOutputMode] and
+  /// the renderer selected via [selectRendererType] are honoured:
+  /// the analog stage and renderer are created from the selected
+  /// type here, exactly as upstream.
   bool open(
     RomImage controlROMImage,
     RomImage pcmROMImage, {
     int usePartialCount = defaultMaxPartials,
     AnalogOutputMode analogOutputMode = AnalogOutputMode.digitalOnly,
   }) {
-    if (analogOutputMode != AnalogOutputMode.digitalOnly) {
-      throw ArgumentError.value(
-        analogOutputMode,
-        'analogOutputMode',
-        'only digitalOnly is supported',
-      );
-    }
     if (_opened) return false;
+    _activeRendererType = _selectedRendererType;
     _analogOutputMode = analogOutputMode;
     _partialCount = usePartialCount & 0xFFFFFFFF; // Bit32u
     abortingPoly = null;
@@ -1487,6 +1504,11 @@ class Synth implements SynthContext {
       _midiEventQueueSysexStorageBufferSize,
     );
 
+    _analog = Analog.create(
+      analogOutputMode,
+      _controlROMFeatures!.oldMT32AnalogLPF,
+      getSelectedRendererType(),
+    );
     setOutputGain(_outputGain);
     setReverbOutputGain(_reverbOutputGain);
 
@@ -1509,6 +1531,7 @@ class Synth implements SynthContext {
     _opened = false;
     _display = null;
     _midiQueue = null;
+    _analog = null;
     _renderer = null;
     _partialManager = null;
     for (var i = 0; i < 9; i++) {
@@ -2481,9 +2504,22 @@ class Synth implements SynthContext {
   void render(Int16List stream, int frames) {
     if (frames <= 0) return;
     if (_opened) {
-      _renderer?._renderStereo(stream, frames);
+      _renderer?._renderStereoInt(stream, frames);
     } else {
       muteSampleBuffer(stream, frames << 1);
+    }
+  }
+
+  /// Port of upstream `Synth::render(float*, Bit32u)`: float
+  /// (normalised unity-scale) interleaved stereo output. On an
+  /// integer-selected synth the int render is converted per sample
+  /// (upstream `RendererImpl<IntSample>::render(FloatSample*)`).
+  void renderFloat(Float32List stream, int frames) {
+    if (frames <= 0) return;
+    if (_opened) {
+      _renderer?._renderStereoFloat(stream, frames);
+    } else {
+      muteFloatSampleBuffer(stream, frames << 1);
     }
   }
 
@@ -2524,9 +2560,12 @@ class Synth implements SynthContext {
   }
 }
 
-/// Port of upstream `RendererImpl<IntSample>` (Synth.cpp), DIGITAL_ONLY
-/// analog path only: Null LPF with fixed-point gains (256x, >>8) and
-/// clipping, in passes of at most [maxSamplesPerRun].
+/// Port of upstream `RendererImpl<Sample>` (Synth.cpp) for both
+/// sample types. DAC streams are produced in event-sized chunks
+/// into the tmp buffers, then mixed down through the analog stage
+/// in passes of at most [maxSamplesPerRun] output frames (upstream
+/// `doRender`: `doRenderStreams(tmp, analog.getDACStreamsLength(
+/// passLen))` followed by `analog.process(..., passLen)`).
 class _Renderer {
   final Synth _synth;
 
@@ -2537,7 +2576,20 @@ class _Renderer {
   final Int16List _tmpReverbWetLeft = Int16List(maxSamplesPerRun);
   final Int16List _tmpReverbWetRight = Int16List(maxSamplesPerRun);
 
+  final Float32List _tmpFloatNonReverbLeft = Float32List(maxSamplesPerRun);
+  final Float32List _tmpFloatNonReverbRight = Float32List(maxSamplesPerRun);
+  final Float32List _tmpFloatReverbDryLeft = Float32List(maxSamplesPerRun);
+  final Float32List _tmpFloatReverbDryRight = Float32List(maxSamplesPerRun);
+  final Float32List _tmpFloatReverbWetLeft = Float32List(maxSamplesPerRun);
+  final Float32List _tmpFloatReverbWetRight = Float32List(maxSamplesPerRun);
+
+  // Conversion scratch for doRenderAndConvert passes.
+  final Int16List _cnvInt = Int16List(maxSamplesPerRun << 1);
+  final Float32List _cnvFloat = Float32List(maxSamplesPerRun << 1);
+
   _Renderer(this._synth);
+
+  bool get _isFloat => _synth._activeRendererType == RendererType.float;
 
   void _updateDisplayState() {
     final display = _synth._display;
@@ -2579,57 +2631,97 @@ class _Renderer {
     }
   }
 
+  // Port of upstream `produceDistortedSample` (Synth.cpp).
+  static double _produceDistortedSample(double sample) {
+    if (sample < -1.0) return sample + 2.0;
+    if (1.0 < sample) return sample - 2.0;
+    return sample;
+  }
+
+  /// Port of `RendererImpl<FloatSample>::produceLA32Output`.
+  void _produceLA32OutputFloat(Float32List buffer, int len) {
+    switch (_synth._dacInputMode) {
+      case DacInputMode.nice:
+        for (var i = 0; i < len; i++) {
+          buffer[i] = buffer[i] * 2.0;
+        }
+        break;
+      case DacInputMode.generation2:
+        for (var i = 0; i < len; i++) {
+          buffer[i] = _produceDistortedSample(2.0 * buffer[i]);
+        }
+        break;
+      default:
+        break;
+    }
+  }
+
+  /// Port of `RendererImpl<FloatSample>::convertSamplesToOutput`.
+  void _convertSamplesToOutputFloat(Float32List buffer, int len) {
+    if (_synth._dacInputMode == DacInputMode.generation1) {
+      for (var i = 0; i < len; i++) {
+        buffer[i] = _produceDistortedSample(2.0 * buffer[i]);
+      }
+    }
+  }
+
   /// Port of `RendererImpl<IntSample>::produceStreams` writing into
-  /// the six tmp buffers (user streams are copied out by callers,
-  /// which is equivalent for the digital-only path).
-  void _produceStreams(int len) {
+  /// the six tmp buffers at [offset] (upstream advances stream
+  /// pointers per chunk; user streams are copied out by callers).
+  void _produceStreamsInt(int len, int offset) {
     final synth = _synth;
+    final nonReverbLeft = Int16List.sublistView(_tmpNonReverbLeft, offset);
+    final nonReverbRight = Int16List.sublistView(_tmpNonReverbRight, offset);
+    final reverbDryLeft = Int16List.sublistView(_tmpReverbDryLeft, offset);
+    final reverbDryRight = Int16List.sublistView(_tmpReverbDryRight, offset);
+    final reverbWetLeft = Int16List.sublistView(_tmpReverbWetLeft, offset);
+    final reverbWetRight = Int16List.sublistView(_tmpReverbWetRight, offset);
     if (synth._activated) {
-      muteSampleBuffer(_tmpNonReverbLeft, len);
-      muteSampleBuffer(_tmpNonReverbRight, len);
-      muteSampleBuffer(_tmpReverbDryLeft, len);
-      muteSampleBuffer(_tmpReverbDryRight, len);
+      muteSampleBuffer(nonReverbLeft, len);
+      muteSampleBuffer(nonReverbRight, len);
+      muteSampleBuffer(reverbDryLeft, len);
+      muteSampleBuffer(reverbDryRight, len);
 
       final pm = synth._partialManager!;
       for (var i = 0; i < synth.getPartialCount(); i++) {
         if (pm.shouldReverb(i)) {
-          pm.produceOutput(i, _tmpReverbDryLeft, _tmpReverbDryRight, len);
+          pm.produceOutput(i, reverbDryLeft, reverbDryRight, len);
         } else {
-          pm.produceOutput(i, _tmpNonReverbLeft, _tmpNonReverbRight, len);
+          pm.produceOutput(i, nonReverbLeft, nonReverbRight, len);
         }
       }
 
-      _produceLA32Output(_tmpReverbDryLeft, len);
-      _produceLA32Output(_tmpReverbDryRight, len);
+      _produceLA32Output(reverbDryLeft, len);
+      _produceLA32Output(reverbDryRight, len);
 
       if (synth.isReverbEnabled()) {
         synth._reverbModel!.process(
-          _tmpReverbDryLeft,
-          _tmpReverbDryRight,
-          _tmpReverbWetLeft,
-          _tmpReverbWetRight,
+          reverbDryLeft,
+          reverbDryRight,
+          reverbWetLeft,
+          reverbWetRight,
           len,
         );
-        _convertSamplesToOutput(_tmpReverbWetLeft, len);
-        _convertSamplesToOutput(_tmpReverbWetRight, len);
+        _convertSamplesToOutput(reverbWetLeft, len);
+        _convertSamplesToOutput(reverbWetRight, len);
       } else {
-        muteSampleBuffer(_tmpReverbWetLeft, len);
-        muteSampleBuffer(_tmpReverbWetRight, len);
+        muteSampleBuffer(reverbWetLeft, len);
+        muteSampleBuffer(reverbWetRight, len);
       }
 
-      _produceLA32Output(_tmpNonReverbLeft, len);
-      _convertSamplesToOutput(_tmpNonReverbLeft, len);
-      _produceLA32Output(_tmpNonReverbRight, len);
-      _convertSamplesToOutput(_tmpNonReverbRight, len);
-      _convertSamplesToOutput(_tmpReverbDryLeft, len);
-      _convertSamplesToOutput(_tmpReverbDryRight, len);
+      _produceLA32Output(nonReverbLeft, len);
+      _convertSamplesToOutput(nonReverbLeft, len);
+      _produceLA32Output(nonReverbRight, len);
+      _convertSamplesToOutput(nonReverbRight, len);
+      _convertSamplesToOutput(reverbDryLeft, len);
+      _convertSamplesToOutput(reverbDryRight, len);
     } else {
-      muteSampleBuffer(_tmpNonReverbLeft, len);
-      muteSampleBuffer(_tmpNonReverbRight, len);
-      muteSampleBuffer(_tmpReverbDryLeft, len);
-      muteSampleBuffer(_tmpReverbDryRight, len);
-      muteSampleBuffer(_tmpReverbWetLeft, len);
-      muteSampleBuffer(_tmpReverbWetRight, len);
+      muteSampleBuffer(nonReverbLeft, len);
+      muteSampleBuffer(nonReverbRight, len);
+      muteSampleBuffer(reverbDryLeft, len);
+      muteSampleBuffer(reverbDryRight, len);
+      muteSampleBuffer(reverbWetLeft, len);
+      muteSampleBuffer(reverbWetRight, len);
     }
 
     synth._partialManager?.clearAlreadyOutputed();
@@ -2639,8 +2731,91 @@ class _Renderer {
     _updateDisplayState();
   }
 
-  /// Port of `RendererImpl::doRenderStreams` event loop; [consume]
-  /// receives each produced chunk (already in the tmp buffers).
+  /// Port of `RendererImpl<FloatSample>::produceStreams` writing
+  /// into the six float tmp buffers at [offset].
+  void _produceStreamsFloat(int len, int offset) {
+    final synth = _synth;
+    final nonReverbLeft = Float32List.sublistView(
+      _tmpFloatNonReverbLeft,
+      offset,
+    );
+    final nonReverbRight = Float32List.sublistView(
+      _tmpFloatNonReverbRight,
+      offset,
+    );
+    final reverbDryLeft = Float32List.sublistView(
+      _tmpFloatReverbDryLeft,
+      offset,
+    );
+    final reverbDryRight = Float32List.sublistView(
+      _tmpFloatReverbDryRight,
+      offset,
+    );
+    final reverbWetLeft = Float32List.sublistView(
+      _tmpFloatReverbWetLeft,
+      offset,
+    );
+    final reverbWetRight = Float32List.sublistView(
+      _tmpFloatReverbWetRight,
+      offset,
+    );
+    if (synth._activated) {
+      muteFloatSampleBuffer(nonReverbLeft, len);
+      muteFloatSampleBuffer(nonReverbRight, len);
+      muteFloatSampleBuffer(reverbDryLeft, len);
+      muteFloatSampleBuffer(reverbDryRight, len);
+
+      final pm = synth._partialManager!;
+      for (var i = 0; i < synth.getPartialCount(); i++) {
+        if (pm.shouldReverb(i)) {
+          pm.produceOutputFloat(i, reverbDryLeft, reverbDryRight, len);
+        } else {
+          pm.produceOutputFloat(i, nonReverbLeft, nonReverbRight, len);
+        }
+      }
+
+      _produceLA32OutputFloat(reverbDryLeft, len);
+      _produceLA32OutputFloat(reverbDryRight, len);
+
+      if (synth.isReverbEnabled()) {
+        synth._reverbModel!.processFloat(
+          reverbDryLeft,
+          reverbDryRight,
+          reverbWetLeft,
+          reverbWetRight,
+          len,
+        );
+        _convertSamplesToOutputFloat(reverbWetLeft, len);
+        _convertSamplesToOutputFloat(reverbWetRight, len);
+      } else {
+        muteFloatSampleBuffer(reverbWetLeft, len);
+        muteFloatSampleBuffer(reverbWetRight, len);
+      }
+
+      _produceLA32OutputFloat(nonReverbLeft, len);
+      _convertSamplesToOutputFloat(nonReverbLeft, len);
+      _produceLA32OutputFloat(nonReverbRight, len);
+      _convertSamplesToOutputFloat(nonReverbRight, len);
+      _convertSamplesToOutputFloat(reverbDryLeft, len);
+      _convertSamplesToOutputFloat(reverbDryRight, len);
+    } else {
+      muteFloatSampleBuffer(nonReverbLeft, len);
+      muteFloatSampleBuffer(nonReverbRight, len);
+      muteFloatSampleBuffer(reverbDryLeft, len);
+      muteFloatSampleBuffer(reverbDryRight, len);
+      muteFloatSampleBuffer(reverbWetLeft, len);
+      muteFloatSampleBuffer(reverbWetRight, len);
+    }
+
+    synth._partialManager?.clearAlreadyOutputed();
+    synth._renderedSampleCount =
+        (synth._renderedSampleCount + len) & 0xFFFFFFFF;
+    _updateDisplayState();
+  }
+
+  /// Port of `RendererImpl::doRenderStreams` event loop over
+  /// [frames] DAC frames; [consume] produces and consumes each
+  /// chunk (via `_produceStreamsInt`/`_produceStreamsFloat`).
   void _produceWithEvents(int frames, void Function(int len) consume) {
     final synth = _synth;
     final queue = synth._midiQueue!;
@@ -2667,7 +2842,6 @@ class _Renderer {
           }
         }
       }
-      _produceStreams(thisLen);
       consume(thisLen);
       remaining -= thisLen;
     }
@@ -2683,9 +2857,67 @@ class _Renderer {
     dst.setRange(dstFrameOffset, dstFrameOffset + len, src, 0);
   }
 
+  void _copySegmentFloat(
+    Int16List? dst,
+    int dstFrameOffset,
+    Float32List src,
+    int len,
+  ) {
+    if (dst == null) return;
+    for (var i = 0; i < len; i++) {
+      dst[dstFrameOffset + i] = Synth.convertSampleToInt(src[i]);
+    }
+  }
+
   void _renderStreams(DacOutputStreams streams, int frames) {
     var offset = 0;
+    if (_isFloat) {
+      // Upstream doRenderAndConvertStreams: produce DAC streams in
+      // the renderer's own sample type, then convert per sample.
+      _produceWithEvents(frames, (len) {
+        _produceStreamsFloat(len, 0);
+        _copySegmentFloat(
+          streams.nonReverbLeft,
+          offset,
+          _tmpFloatNonReverbLeft,
+          len,
+        );
+        _copySegmentFloat(
+          streams.nonReverbRight,
+          offset,
+          _tmpFloatNonReverbRight,
+          len,
+        );
+        _copySegmentFloat(
+          streams.reverbDryLeft,
+          offset,
+          _tmpFloatReverbDryLeft,
+          len,
+        );
+        _copySegmentFloat(
+          streams.reverbDryRight,
+          offset,
+          _tmpFloatReverbDryRight,
+          len,
+        );
+        _copySegmentFloat(
+          streams.reverbWetLeft,
+          offset,
+          _tmpFloatReverbWetLeft,
+          len,
+        );
+        _copySegmentFloat(
+          streams.reverbWetRight,
+          offset,
+          _tmpFloatReverbWetRight,
+          len,
+        );
+        offset += len;
+      });
+      return;
+    }
     _produceWithEvents(frames, (len) {
+      _produceStreamsInt(len, 0);
       _copySegment(streams.nonReverbLeft, offset, _tmpNonReverbLeft, len);
       _copySegment(streams.nonReverbRight, offset, _tmpNonReverbRight, len);
       _copySegment(streams.reverbDryLeft, offset, _tmpReverbDryLeft, len);
@@ -2696,33 +2928,130 @@ class _Renderer {
     });
   }
 
-  /// Port of `RendererImpl::doRender` + `AnalogImpl` at DIGITAL_ONLY
-  /// (Null LPF): `(nonReverb+dry)*synthGain + wet*reverbGain`, then shift and clip.
-  void _renderStereo(Int16List stream, int frames) {
+  /// Port of `RendererImpl::doRender` (int): DAC streams are
+  /// produced for `analog.getDACStreamsLength(passLen)` frames per
+  /// pass, then mixed down by `Analog.processInt`.
+  void _doRenderInt(Int16List stream, int frames) {
     final synth = _synth;
+    final analog = synth._analog!;
     if (!synth._activated) {
       synth._renderedSampleCount =
-          (synth._renderedSampleCount + frames) & 0xFFFFFFFF;
+          (synth._renderedSampleCount + analog.getDACStreamsLength(frames)) &
+          0xFFFFFFFF;
+      analog.processInt(null, null, null, null, null, null, null, frames);
       muteSampleBuffer(stream, frames << 1);
       _updateDisplayState();
       return;
     }
     var offset = 0;
-    final synthGain = synth._synthGainInt;
-    final reverbGain = synth._reverbGainInt;
-    _produceWithEvents(frames, (len) {
-      final base = offset << 1;
-      for (var i = 0; i < len; i++) {
-        final inL =
-            (_tmpNonReverbLeft[i] + _tmpReverbDryLeft[i]) * synthGain +
-            _tmpReverbWetLeft[i] * reverbGain;
-        final inR =
-            (_tmpNonReverbRight[i] + _tmpReverbDryRight[i]) * synthGain +
-            _tmpReverbWetRight[i] * reverbGain;
-        stream[base + i * 2] = clipSampleEx(inL >> 8);
-        stream[base + i * 2 + 1] = clipSampleEx(inR >> 8);
+    var remaining = frames;
+    while (remaining > 0) {
+      final passLen = remaining > maxSamplesPerRun
+          ? maxSamplesPerRun
+          : remaining;
+      final dacLen = analog.getDACStreamsLength(passLen);
+      var fill = 0;
+      _produceWithEvents(dacLen, (len) {
+        _produceStreamsInt(len, fill);
+        fill += len;
+      });
+      analog.processInt(
+        Int16List.sublistView(stream, offset << 1),
+        _tmpNonReverbLeft,
+        _tmpNonReverbRight,
+        _tmpReverbDryLeft,
+        _tmpReverbDryRight,
+        _tmpReverbWetLeft,
+        _tmpReverbWetRight,
+        passLen,
+      );
+      offset += passLen;
+      remaining -= passLen;
+    }
+  }
+
+  /// Port of `RendererImpl::doRender` (float), via
+  /// `Analog.processFloat`.
+  void _doRenderFloat(Float32List stream, int frames) {
+    final synth = _synth;
+    final analog = synth._analog!;
+    if (!synth._activated) {
+      synth._renderedSampleCount =
+          (synth._renderedSampleCount + analog.getDACStreamsLength(frames)) &
+          0xFFFFFFFF;
+      analog.processFloat(null, null, null, null, null, null, null, frames);
+      muteFloatSampleBuffer(stream, frames << 1);
+      _updateDisplayState();
+      return;
+    }
+    var offset = 0;
+    var remaining = frames;
+    while (remaining > 0) {
+      final passLen = remaining > maxSamplesPerRun
+          ? maxSamplesPerRun
+          : remaining;
+      final dacLen = analog.getDACStreamsLength(passLen);
+      var fill = 0;
+      _produceWithEvents(dacLen, (len) {
+        _produceStreamsFloat(len, fill);
+        fill += len;
+      });
+      analog.processFloat(
+        Float32List.sublistView(stream, offset << 1),
+        _tmpFloatNonReverbLeft,
+        _tmpFloatNonReverbRight,
+        _tmpFloatReverbDryLeft,
+        _tmpFloatReverbDryRight,
+        _tmpFloatReverbWetLeft,
+        _tmpFloatReverbWetRight,
+        passLen,
+      );
+      offset += passLen;
+      remaining -= passLen;
+    }
+  }
+
+  /// `RendererImpl<Sample>::render(IntSample*)`: direct on an int
+  /// synth, `doRenderAndConvert` on a float synth.
+  void _renderStereoInt(Int16List stream, int frames) {
+    if (!_isFloat) {
+      _doRenderInt(stream, frames);
+      return;
+    }
+    var offset = 0;
+    var remaining = frames;
+    while (remaining > 0) {
+      final passLen = remaining > maxSamplesPerRun
+          ? maxSamplesPerRun
+          : remaining;
+      _doRenderFloat(_cnvFloat, passLen);
+      for (var i = 0; i < passLen << 1; i++) {
+        stream[(offset << 1) + i] = Synth.convertSampleToInt(_cnvFloat[i]);
       }
-      offset += len;
-    });
+      offset += passLen;
+      remaining -= passLen;
+    }
+  }
+
+  /// `RendererImpl<Sample>::render(FloatSample*)`: direct on a
+  /// float synth, `doRenderAndConvert` on an int synth.
+  void _renderStereoFloat(Float32List stream, int frames) {
+    if (_isFloat) {
+      _doRenderFloat(stream, frames);
+      return;
+    }
+    var offset = 0;
+    var remaining = frames;
+    while (remaining > 0) {
+      final passLen = remaining > maxSamplesPerRun
+          ? maxSamplesPerRun
+          : remaining;
+      _doRenderInt(_cnvInt, passLen);
+      for (var i = 0; i < passLen << 1; i++) {
+        stream[(offset << 1) + i] = Synth.convertSampleToFloat(_cnvInt[i]);
+      }
+      offset += passLen;
+      remaining -= passLen;
+    }
   }
 }

@@ -66,6 +66,10 @@ abstract class SynthContext {
 
   int getPartialCount() => throw UnimplementedError('getPartialCount');
 
+  /// Renderer selected before open(); Partial uses it at
+  /// construction to pick its wave-generator pair.
+  RendererType getSelectedRendererType() => RendererType.bit16s;
+
   bool isNiceAmpRampEnabled();
   bool isNicePanningEnabled() =>
       throw UnimplementedError('isNicePanningEnabled');

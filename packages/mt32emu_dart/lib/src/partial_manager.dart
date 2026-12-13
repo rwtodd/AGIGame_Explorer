@@ -15,7 +15,6 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 //
 // Pure-Dart port of PartialManager.cpp from munt libmt32emu 2.8.4.
-// Integer renderer only: the float produceOutput overload is dropped.
 // printDebug calls are omitted (monitor macros are 0 upstream).
 
 import 'dart:typed_data';
@@ -76,6 +75,15 @@ class PartialManager {
     int bufferLength,
   ) {
     return partialTable[i].produceOutput(leftBuf, rightBuf, bufferLength);
+  }
+
+  bool produceOutputFloat(
+    int i,
+    Float32List leftBuf,
+    Float32List rightBuf,
+    int bufferLength,
+  ) {
+    return partialTable[i].produceOutputFloat(leftBuf, rightBuf, bufferLength);
   }
 
   void deactivateAll() {

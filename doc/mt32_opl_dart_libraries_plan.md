@@ -245,6 +245,18 @@ analog mode vs FFI munt configured identically, tolerances set
 from the Phase 2 noise floor), throughput re-measured at each new
 rate, existing integer/digital-only gates unchanged.
 
+Phase 4.5 result note (implemented 2026-12-08): all four items
+landed. Differential vs FFI munt (`test/oracle_float_analog_test.dart`,
+single-note script): float/digital, int coarse, int accurate
+(48 kHz) and int oversampled (96 kHz) each measured correlation
+0.99975, rmsError ≈14.1 LSB — the same TVP-jitter-dominated
+profile as the integer gate. Throughput re-measured with
+`tool/bench_render.dart` (JIT, sustained polyphony): float
+11.5× realtime, oversampled 96 kHz 16.7×, float+SRC-to-44.1 kHz
+10.8×; LA32 partial production stays at 32 kHz internally, so the
+analog/SRC stages add little cost. Integer/digital-only output
+unchanged (full suite + int differential green).
+
 Feasibility measurements (2026-12-08, `tool/bench_render.dart`,
 20 s of sustained heavy polyphony, 31 partials active at end,
 CM-32L): current integer path renders at **22.5× realtime under

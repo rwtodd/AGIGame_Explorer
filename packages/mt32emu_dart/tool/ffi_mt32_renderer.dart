@@ -45,6 +45,11 @@ typedef _RenderBit16sNative = Void Function(
   Pointer<Int16> stream,
   Uint32 len,
 );
+typedef _RenderFloatNative = Void Function(
+  Pointer<Void> context,
+  Pointer<Float> stream,
+  Uint32 len,
+);
 typedef _GetSampleRateNative = Uint32 Function(Pointer<Void> context);
 typedef _SetModeNative = Void Function(Pointer<Void> context, Int32 mode);
 typedef _SetQueueSizeNative = Uint32 Function(
@@ -65,10 +70,14 @@ final class FfiMt32Renderer implements Mt32Renderer {
   FfiMt32Renderer._(this._ctx, this._b);
 
   /// Opens a synth from ROM file paths in [libraryPath]'s library.
+  /// [analogMode]: 0 digital-only, 1 coarse, 2 accurate,
+  /// 3 oversampled. [rendererType]: 0 BIT16S, 1 FLOAT.
   factory FfiMt32Renderer.open({
     required String libraryPath,
     required String controlRomPath,
     required String pcmRomPath,
+    int analogMode = 0,
+    int rendererType = 0,
   }) {
     final b = _Bindings(DynamicLibrary.open(libraryPath));
     final ctx = b.createContext(nullptr, nullptr);
@@ -88,9 +97,9 @@ final class FfiMt32Renderer implements Mt32Renderer {
         malloc.free(native);
       }
     }
-    b.setAnalogOutputMode(ctx, 0); // DIGITAL_ONLY
+    b.setAnalogOutputMode(ctx, analogMode);
     b.setSrcQuality(ctx, 2); // GOOD
-    b.selectRendererType(ctx, 0); // BIT16S
+    b.selectRendererType(ctx, rendererType);
     b.setMidiEventQueueSize(ctx, _kQueueSize);
     check(b.openSynth(ctx), 'mt32emu_open_synth');
     return FfiMt32Renderer._(ctx, b);
@@ -164,6 +173,21 @@ final class FfiMt32Renderer implements Mt32Renderer {
     }
   }
 
+  /// Float render (mt32emu_render_float), for FLOAT-renderer mode.
+  void renderFloatInto(Float32List out, int frames) {
+    _checkUsable();
+    if (out.length < frames * 2) {
+      throw ArgumentError('out too small for $frames stereo frames');
+    }
+    final buf = malloc.allocate<Float>(frames * 2 * sizeOf<Float>());
+    try {
+      _b.renderFloat(_ctx, buf, frames);
+      out.setRange(0, frames * 2, buf.asTypedList(frames * 2));
+    } finally {
+      malloc.free(buf);
+    }
+  }
+
   @override
   void dispose() {
     if (_disposed) return;
@@ -183,6 +207,7 @@ final class _Bindings {
   final int Function(Pointer<Void>, Pointer<Uint8>, int) playSysex;
   final void Function(Pointer<Void>, Pointer<Uint8>, int) playSysexNow;
   final void Function(Pointer<Void>, Pointer<Int16>, int) renderBit16s;
+  final void Function(Pointer<Void>, Pointer<Float>, int) renderFloat;
   final int Function(Pointer<Void>) getSampleRate;
   final void Function(Pointer<Void>, int) setAnalogOutputMode;
   final void Function(Pointer<Void>, int) setSrcQuality;
@@ -218,6 +243,9 @@ final class _Bindings {
           .asFunction(),
       renderBit16s = lib
           .lookup<NativeFunction<_RenderBit16sNative>>('mt32emu_render_bit16s')
+          .asFunction(),
+      renderFloat = lib
+          .lookup<NativeFunction<_RenderFloatNative>>('mt32emu_render_float')
           .asFunction(),
       getSampleRate = lib
           .lookup<NativeFunction<_GetSampleRateNative>>(

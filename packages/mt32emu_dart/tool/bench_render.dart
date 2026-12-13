@@ -24,6 +24,9 @@ int pack(int status, int d1, [int d2 = 0]) =>
 
 void main(List<String> args) {
   final seconds = args.isNotEmpty ? int.parse(args[0]) : 20;
+  // Optional mode: digital (default), coarse, accurate, oversampled,
+  // float (float renderer, digital-only), src44100 (float + SRC).
+  final mode = args.length > 1 ? args[1] : 'digital';
   final romDir = Platform.environment['MT32EMU_ROM_DIR'];
   if (romDir == null) {
     stderr.writeln('set MT32EMU_ROM_DIR to a directory with MT-32/CM-32L ROMs');
@@ -53,10 +56,20 @@ void main(List<String> args) {
     return;
   }
 
+  final analogMode = switch (mode) {
+    'coarse' => AnalogOutputMode.coarse,
+    'accurate' => AnalogOutputMode.accurate,
+    'oversampled' => AnalogOutputMode.oversampled,
+    _ => AnalogOutputMode.digitalOnly,
+  };
   final synth = Mt32Synth.fromRomBytes(
     controlRomBytes: File(control).readAsBytesSync(),
     pcmRomBytes: File(pcm!).readAsBytesSync(),
+    analogOutputMode: analogMode,
+    floatRenderer: mode == 'float' || mode == 'src44100',
+    outputSampleRate: mode == 'src44100' ? 44100 : 0,
   );
+  final rate = synth.actualOutputSampleRate;
 
   // Assign varied factory programs to channels 2..9 (factory parts).
   const programs = [0, 5, 11, 24, 33, 45, 60, 88];
@@ -66,7 +79,7 @@ void main(List<String> args) {
     synth.sendShortMessage(pack(0xB1 + ch, 64, 127)); // sustain on
   }
 
-  final totalFrames = seconds * 32000;
+  final totalFrames = seconds * rate;
   final block = Int16List(1024 * 2);
   var rendered = 0;
   var noteCursor = 0;
@@ -75,7 +88,7 @@ void main(List<String> args) {
   while (rendered < totalFrames) {
     // Every 100 ms of audio, fire 4 fresh notes on rotating
     // channels so envelopes keep most partials busy.
-    if (rendered % 3200 == 0) {
+    if (rendered % (rate ~/ 10) < 1024) {
       for (var n = 0; n < 4; n++) {
         final ch = 1 + (noteCursor % 8);
         final key = 36 + (noteCursor * 7) % 60;
@@ -91,13 +104,14 @@ void main(List<String> args) {
     rendered += 1024;
   }
   sw.stop();
-  final audioSeconds = totalFrames / 32000;
+  final audioSeconds = totalFrames / rate;
   final wallSeconds = sw.elapsedMicroseconds / 1e6;
   stdout.writeln(
-      'rendered ${audioSeconds.toStringAsFixed(1)}s audio in '
-      '${wallSeconds.toStringAsFixed(3)}s wall = '
-      '${(audioSeconds / wallSeconds).toStringAsFixed(1)}x realtime, '
-      'peak=$peak, dropped=${synth.droppedMessageCount}, '
-      'activePartials@end=${synth.activePartialCount}');
+    '[$mode @ $rate Hz] rendered ${audioSeconds.toStringAsFixed(1)}s audio in '
+    '${wallSeconds.toStringAsFixed(3)}s wall = '
+    '${(audioSeconds / wallSeconds).toStringAsFixed(1)}x realtime, '
+    'peak=$peak, dropped=${synth.droppedMessageCount}, '
+    'activePartials@end=${synth.activePartialCount}',
+  );
   synth.dispose();
 }

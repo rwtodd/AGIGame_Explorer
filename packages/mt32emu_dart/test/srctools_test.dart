@@ -84,7 +84,7 @@ Float32List _render(
   double amplitude = 10000,
   required int frames,
 }) {
-  final converter = SampleRateConverter(
+  final converter = ProviderSampleRateConverter(
     _SineProvider(sourceRate, frequency, amplitude),
     sourceRate,
     targetRate,
@@ -118,7 +118,7 @@ double _peak(Float32List out, int startFrame, int endFrame) {
 }
 
 void main() {
-  group('srctools / SampleRateConverter (internal resampler)', () {
+  group('srctools / ProviderSampleRateConverter (internal resampler)', () {
     test('identity rate 32k->32k FASTEST passes the sine through', () {
       const rate = 32000.0;
       const frequency = 1000.0;
@@ -258,7 +258,7 @@ void main() {
     test('small odd-sized requests still make progress and stay finite', () {
       // One frame at a time upsampling, and 7-frame chunks
       // decimating: cascade refills must not stall or spin.
-      final up = SampleRateConverter(
+      final up = ProviderSampleRateConverter(
         _SineProvider(32000, 1000, 10000),
         32000,
         48000,
@@ -270,7 +270,7 @@ void main() {
       }
       expect(_peak(upOut, 480, 4800), lessThan(1.5 * 10000));
 
-      final down = SampleRateConverter(
+      final down = ProviderSampleRateConverter(
         _SineProvider(48000, 1000, 10000),
         48000,
         32000,

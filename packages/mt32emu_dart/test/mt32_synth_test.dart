@@ -77,6 +77,16 @@ int _peakAbs(Int16List pcm) {
   return peak;
 }
 
+double _peakFloatAbs(Float32List pcm) {
+  var peak = 0.0;
+  for (final s in pcm) {
+    expect(s.isFinite, isTrue, reason: 'non-finite float sample');
+    final a = s < 0 ? -s : s;
+    if (a > peak) peak = a;
+  }
+  return peak;
+}
+
 void main() {
   group('argument validation (no ROMs needed)', () {
     test('synthetic bad control ROM bytes throw ArgumentError', () {
@@ -120,9 +130,16 @@ void main() {
       : false;
 
   group('ROM-gated session', () {
-    Mt32Synth openSynth() => Mt32Synth.fromRomBytes(
+    Mt32Synth openSynth({
+      AnalogOutputMode analogOutputMode = AnalogOutputMode.digitalOnly,
+      bool floatRenderer = false,
+      double outputSampleRate = 0,
+    }) => Mt32Synth.fromRomBytes(
       controlRomBytes: roms!.control,
       pcmRomBytes: roms.pcm,
+      analogOutputMode: analogOutputMode,
+      floatRenderer: floatRenderer,
+      outputSampleRate: outputSampleRate,
     );
 
     test('opens from file bytes at native 32000 Hz, no drops yet', () {
@@ -233,6 +250,76 @@ void main() {
       );
       final out = Int16List(512 * 2);
       synth.render(out, 512);
+    });
+
+    test('defaults keep native rate and actual output rate at 32000', () {
+      final synth = openSynth();
+      addTearDown(synth.dispose);
+      expect(synth.nativeSampleRate, 32000);
+      expect(synth.actualOutputSampleRate, 32000);
+      expect(synth.analogOutputMode, AnalogOutputMode.digitalOnly);
+      expect(synth.floatRenderer, isFalse);
+      expect(synth.outputSampleRate, 0);
+    });
+
+    test('floatRenderer renderFloat renders non-silent audio', () {
+      final synth = openSynth(floatRenderer: true);
+      addTearDown(synth.dispose);
+      expect(synth.floatRenderer, isTrue);
+      expect(synth.nativeSampleRate, 32000);
+      expect(synth.actualOutputSampleRate, 32000);
+      _syntheticInit(synth);
+      synth.sendShort(0xC1, 0);
+      synth.sendShort(0x91, 60, 100); // note on C4
+      final out = Float32List(4096 * 2);
+      synth.renderFloat(out, 4096);
+      expect(_peakFloatAbs(out), greaterThan(0.001));
+      expect(synth.renderedSampleCount, 4096);
+      synth.sendShort(0x81, 60, 0); // note off
+    });
+
+    test('analogOutputMode accurate reports native rate 48000', () {
+      final synth = openSynth(analogOutputMode: AnalogOutputMode.accurate);
+      addTearDown(synth.dispose);
+      expect(synth.analogOutputMode, AnalogOutputMode.accurate);
+      expect(synth.nativeSampleRate, 48000);
+      // No output-rate conversion requested: actual == native.
+      expect(synth.actualOutputSampleRate, 48000);
+    });
+
+    test('outputSampleRate 44100 renders the requested frame count '
+        'at the output rate, non-silent', () {
+      final synth = openSynth(floatRenderer: true, outputSampleRate: 44100);
+      addTearDown(synth.dispose);
+      expect(synth.nativeSampleRate, 32000);
+      expect(synth.actualOutputSampleRate, 44100);
+      _syntheticInit(synth);
+      synth.sendShort(0xC1, 0);
+      synth.sendShort(0x91, 60, 100); // note on C4
+      const frames = 44100; // exactly one output second
+      final out = Int16List(frames * 2);
+      synth.render(out, frames);
+      expect(_peakAbs(out), greaterThan(50));
+      // One output second consumes about 32000 synth frames.
+      expect(synth.renderedSampleCount, closeTo(32000, 0.05 * 32000));
+
+      final floatOut = Float32List(4410 * 2);
+      synth.renderFloat(floatOut, 4410);
+      expect(_peakFloatAbs(floatOut), greaterThan(0.001));
+      synth.sendShort(0x81, 60, 0); // note off
+    });
+
+    test('renderFloat validates the output buffer size', () {
+      final synth = openSynth(floatRenderer: true);
+      addTearDown(synth.dispose);
+      expect(
+        () => synth.renderFloat(Float32List(10), 4096),
+        throwsArgumentError,
+      );
+      expect(
+        () => synth.renderFloat(Float32List(8192), -1),
+        throwsArgumentError,
+      );
     });
   }, skip: skipReason);
 }

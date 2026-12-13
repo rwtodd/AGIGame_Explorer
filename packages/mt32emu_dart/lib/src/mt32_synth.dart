@@ -25,6 +25,7 @@ import 'dart:typed_data';
 import 'enumerations.dart';
 import 'report_handler.dart';
 import 'rom_info.dart';
+import 'sample_rate_converter.dart';
 import 'synth.dart';
 
 /// One open MT-32 synth session at the native 32 kHz rate.
@@ -55,8 +56,11 @@ import 'synth.dart';
 ///   [Synth.open] (default 8192, upstream default is 1024).
 /// - A queue-full result from a queued message drops the message and
 ///   increments [droppedMessageCount]; it never throws into the caller.
-/// - Output is pinned to the native [nativeSampleRate] (32000 Hz,
-///   digital-only path): no analog LPF modes, no sample-rate conversion.
+/// - Output defaults to the native [nativeSampleRate] (32000 Hz,
+///   digital-only path): no analog LPF modes, no sample-rate
+///   conversion. Pass [analogOutputMode] for analog LPF emulation
+///   rates, [floatRenderer] for the float wave generator, and
+///   [outputSampleRate] to resample output to a host rate.
 /// - Any use after [dispose] throws [StateError]. [dispose] itself is
 ///   idempotent.
 ///
@@ -66,11 +70,25 @@ class Mt32Synth {
   final Synth _synth;
   final RomInfo _controlRomInfo;
   final RomInfo _pcmRomInfo;
+  final AnalogOutputMode _analogOutputMode;
+  final bool _floatRenderer;
+  final double _outputSampleRate;
+  final SamplerateConversionQuality _srcQuality;
+  final SampleRateConverter? _converter;
 
   bool _disposed = false;
   int _droppedMessageCount = 0;
 
-  Mt32Synth._(this._synth, this._controlRomInfo, this._pcmRomInfo);
+  Mt32Synth._(
+    this._synth,
+    this._controlRomInfo,
+    this._pcmRomInfo, {
+    required this._analogOutputMode,
+    required this._floatRenderer,
+    required this._outputSampleRate,
+    required this._srcQuality,
+    required this._converter,
+  });
 
   /// Opens a synth from already-identified ROM images.
   ///
@@ -83,15 +101,31 @@ class Mt32Synth {
     int midiQueueSize = 8192,
     ReportHandler? reportHandler,
     int tvpJitterSeed = 1,
+    AnalogOutputMode analogOutputMode = AnalogOutputMode.digitalOnly,
+    bool floatRenderer = false,
+    double outputSampleRate = 0,
+    SamplerateConversionQuality srcQuality = SamplerateConversionQuality.good,
   }) {
+    if (outputSampleRate < 0 || outputSampleRate.isNaN) {
+      throw ArgumentError.value(
+        outputSampleRate,
+        'outputSampleRate',
+        'must be 0 (synth native rate) or positive',
+      );
+    }
     final synth = Synth(reportHandler, tvpJitterSeed);
     // Widen the MIDI queue before open(), matching the FFI session.
     synth.setMIDIEventQueueSize(midiQueueSize);
+    if (floatRenderer) {
+      // Renderer selection must happen before open() (upstream
+      // creates the renderer in openSynth).
+      synth.selectRendererType(RendererType.float);
+    }
     final opened = synth.open(
       controlRom,
       pcmRom,
       usePartialCount: partialCount,
-      analogOutputMode: AnalogOutputMode.digitalOnly,
+      analogOutputMode: analogOutputMode,
     );
     if (!opened) {
       synth.close();
@@ -101,7 +135,25 @@ class Mt32Synth {
         '"${pcmRom.info.shortName}" (incompatible pairing?)',
       );
     }
-    return Mt32Synth._(synth, controlRom.info, pcmRom.info);
+    // Sample-rate conversion only when an explicit output rate
+    // differs from the synth's analog stereo output rate; equal
+    // rates need no converter (the converter would delegate
+    // anyway), and 0 means "synth native rate, no conversion".
+    SampleRateConverter? converter;
+    if (outputSampleRate > 0 &&
+        outputSampleRate != synth.getStereoOutputSampleRate()) {
+      converter = SampleRateConverter(synth, outputSampleRate, srcQuality);
+    }
+    return Mt32Synth._(
+      synth,
+      controlRom.info,
+      pcmRom.info,
+      analogOutputMode: analogOutputMode,
+      floatRenderer: floatRenderer,
+      outputSampleRate: outputSampleRate,
+      srcQuality: srcQuality,
+      converter: converter,
+    );
   }
 
   /// Identifies one ROM image from [a], or merges two half images.
@@ -174,6 +226,10 @@ class Mt32Synth {
     int midiQueueSize = 8192,
     ReportHandler? reportHandler,
     int tvpJitterSeed = 1,
+    AnalogOutputMode analogOutputMode = AnalogOutputMode.digitalOnly,
+    bool floatRenderer = false,
+    double outputSampleRate = 0,
+    SamplerateConversionQuality srcQuality = SamplerateConversionQuality.good,
   }) {
     return Mt32Synth.open(
       controlRom: _identifyMerge(controlRomBytes, controlRomPart2),
@@ -182,6 +238,10 @@ class Mt32Synth {
       midiQueueSize: midiQueueSize,
       reportHandler: reportHandler,
       tvpJitterSeed: tvpJitterSeed,
+      analogOutputMode: analogOutputMode,
+      floatRenderer: floatRenderer,
+      outputSampleRate: outputSampleRate,
+      srcQuality: srcQuality,
     );
   }
 
@@ -204,9 +264,51 @@ class Mt32Synth {
     return _pcmRomInfo;
   }
 
-  /// Actual output sample rate: 32000 with the pinned digital-only mode.
+  /// The analog output mode the synth was opened with.
+  AnalogOutputMode get analogOutputMode {
+    _checkUsable();
+    return _analogOutputMode;
+  }
+
+  /// Whether the float renderer was selected at open time.
+  bool get floatRenderer {
+    _checkUsable();
+    return _floatRenderer;
+  }
+
+  /// The requested output sample rate (0 = synth native rate, no
+  /// conversion), as passed at open time.
+  double get outputSampleRate {
+    _checkUsable();
+    return _outputSampleRate;
+  }
+
+  /// The sample-rate conversion quality requested at open time.
+  SamplerateConversionQuality get srcQuality {
+    _checkUsable();
+    return _srcQuality;
+  }
+
+  /// Synth analog stereo output sample rate (32000 for
+  /// digital-only/coarse, 48000 for accurate, 96000 for
+  /// oversampled). This is the rate the synth itself produces;
+  /// when an output sample rate conversion is active, frames
+  /// from [render] / [renderFloat] are at [actualOutputSampleRate]
+  /// instead.
   int get nativeSampleRate {
     _checkUsable();
+    return _synth.getStereoOutputSampleRate();
+  }
+
+  /// Sample rate of frames produced by [render] and [renderFloat]:
+  /// the requested output rate when conversion is active,
+  /// otherwise [nativeSampleRate].
+  int get actualOutputSampleRate {
+    _checkUsable();
+    final converter = _converter;
+    if (converter != null) {
+      return converter.targetSampleRate.round();
+    }
     return _synth.getStereoOutputSampleRate();
   }
 
@@ -267,8 +369,12 @@ class Mt32Synth {
     _synth.playSysexNow(bytes);
   }
 
-  /// Renders [frames] interleaved stereo frames at [nativeSampleRate]
-  /// into [out] (must hold at least `frames * 2` samples).
+  /// Renders [frames] interleaved stereo frames at
+  /// [actualOutputSampleRate] into [out] (must hold at least
+  /// `frames * 2` samples). With the defaults (no output sample
+  /// rate requested) this is exactly [Synth.render] at
+  /// [nativeSampleRate]; with conversion active the frames are
+  /// resampled to the requested output rate.
   void render(Int16List out, int frames) {
     _checkUsable();
     if (frames < 0) {
@@ -281,7 +387,37 @@ class Mt32Synth {
         'must hold at least frames*2 (${frames * 2}) samples',
       );
     }
-    _synth.render(out, frames);
+    final converter = _converter;
+    if (converter != null) {
+      converter.getOutputSamplesInt(out, frames);
+    } else {
+      _synth.render(out, frames);
+    }
+  }
+
+  /// Renders [frames] interleaved stereo float frames at
+  /// [actualOutputSampleRate] into [out] (must hold at least
+  /// `frames * 2` samples). Without conversion this delegates to
+  /// [Synth.renderFloat]; with conversion active the float output
+  /// is resampled to the requested output rate.
+  void renderFloat(Float32List out, int frames) {
+    _checkUsable();
+    if (frames < 0) {
+      throw ArgumentError.value(frames, 'frames', 'must not be negative');
+    }
+    if (out.length < frames * 2) {
+      throw ArgumentError.value(
+        out.length,
+        'out',
+        'must hold at least frames*2 (${frames * 2}) samples',
+      );
+    }
+    final converter = _converter;
+    if (converter != null) {
+      converter.getOutputSamples(out, frames);
+    } else {
+      _synth.renderFloat(out, frames);
+    }
   }
 
   /// Whether subsequent [render] calls may produce non-trivial output

@@ -9,7 +9,7 @@ import 'package:mt32emu_dart/src/report_handler.dart';
 import 'package:mt32emu_dart/src/structures.dart';
 import 'package:test/test.dart';
 
-class FakeSynth implements SynthContext {
+class FakeSynth extends SynthContext {
   final MemParams mem = MemParams(Uint8List(MemParams.size), 0);
   final ControlROMFeatureSet features = ControlROMFeatureSet();
   final ControlROMMap map = ControlROMMap(

@@ -32,27 +32,23 @@
 // from upstream float in the last bits; verification gates for this
 // code are tolerance-based, not bit-exact.
 //
-// Deviations forced by the Dart host API (see srctools.dart for the
-// cursor/buffer conventions):
-// * Upstream SampleRateConverter takes a Synth& and pulls from it
-//   through a SynthWrapper; here the constructor takes any
-//   FloatSampleProvider plus its source sample rate, so the integer
-//   core can feed it without a Synth. Because `useSynthDelegate`
-//   upstream bypasses all conversion when the synth rate already
-//   equals the target rate, an identity-rate converter here wraps
-//   the source directly (no resampler stage at all).
-// * Upstream's Bit16s getOutputSamples overload (float conversion
-//   via Synth::convertSample) is not ported; callers convert.
-// * Upstream's static getBestAnalogOutputMode /
-//   getSupportedOutputSampleRate and the timestamp conversions are
-//   not ported: they are Synth-bound helpers outside the brief for
-//   this file. The internal-resampler build returns the desired
-//   rate (or 0) upstream, which callers can trivially reproduce.
+// Scale note: upstream's Synth float output is normalised
+// ( Synth::convertSample(float) multiplies by 32768), and the
+// internal resampler passes that scale through untouched
+// (resampling is linear). This port's srctools stages are likewise
+// scale-invariant, so the Synth-backed converter below feeds
+// synth.renderFloat output straight to the resampler model.
+// [ProviderSampleRateConverter] keeps the older provider-based
+// shape whose samples are Int16-scale (see srctools.dart); the
+// scale only matters to whoever consumes the converted float
+// buffer, and [SampleRateConverter.getOutputSamplesInt] applies
+// the upstream convertSample scaling either way.
 
 import 'dart:typed_data';
 
 import 'enumerations.dart';
 import 'srctools.dart';
+import 'synth.dart';
 
 /// Port of upstream `InternalResampler::createModel`
 /// (InternalResampler.cpp): selects the float sample provider
@@ -62,9 +58,7 @@ import 'srctools.dart';
 /// Oversampled bypass: upstream detects oversampled mode by
 /// comparing the synth stereo output rate against
 /// `Synth::getStereoOutputSampleRate(AnalogOutputMode_OVERSAMPLED)`,
-/// which is 96000 Hz. This port has no Synth, so oversampled mode
-/// is decided from `sourceSampleRate == 96000` exactly, as
-/// documented in the brief. In oversampled mode with
+/// which is 96000 Hz. In oversampled mode with
 /// `0.5 * sourceSampleRate <= targetSampleRate` (and quality other
 /// than FASTEST), the IIR interpolation stage (and in some cases the
 /// IIR decimation stage) is bypassed by a single windowed-sinc
@@ -123,7 +117,7 @@ FloatSampleProvider _createModel(
 /// from the source as necessary. The model is built once in the
 /// constructor ([_createModel]) and reused across calls, so filter
 /// state carries over between calls exactly as upstream.
-class SampleRateConverter {
+class ProviderSampleRateConverter {
   /// Creates a converter from [source] (samples at
   /// [sourceSampleRate]) to [targetSampleRate] at [quality].
   ///
@@ -131,7 +125,7 @@ class SampleRateConverter {
   /// `useSynthDelegate` path; otherwise the internal-resampler
   /// model selection of [_createModel] applies, including the
   /// 96000 Hz oversampled bypass.
-  SampleRateConverter(
+  ProviderSampleRateConverter(
     FloatSampleProvider source,
     double sourceSampleRate,
     double targetSampleRate,
@@ -154,4 +148,200 @@ class SampleRateConverter {
   /// for parity with upstream's delegate pair; the model above is
   /// what produces output.
   FloatSampleProvider get source => _source;
+}
+
+/// Port of upstream `InternalResampler::SynthWrapper`
+/// (InternalResampler.cpp): adapts a [Synth] to the srctools
+/// [FloatSampleProvider] interface by rendering float frames from
+/// it. Samples keep the synth float scale (normalised, upstream
+/// `Synth` float-buffer convention).
+class _SynthFloatProvider implements FloatSampleProvider {
+  _SynthFloatProvider(this._synth);
+
+  final Synth _synth;
+
+  @override
+  void getOutputSamples(Float32List outBuffer, int size) {
+    _synth.renderFloat(outBuffer, size);
+  }
+}
+
+/// Upstream `Synth::convertSample(float)` (Synth.h):
+/// `clipSampleEx(Bit32s(sample * 32768.0f))` -- scale by 32768,
+/// truncate toward zero (the C++ float-to-int cast), then clamp to
+/// [-32768, 32767] (`clipSampleEx(Bit32s)`). Computed in double
+/// without per-op binary32 rounding, per the package convention.
+int _convertSampleFloatToInt(double sample) {
+  final scaled = sample * 32768.0;
+  if (scaled >= 32768.0) return 32767;
+  if (scaled <= -32769.0) return -32768;
+  return scaled.truncate();
+}
+
+/// Port of upstream `SampleRateConverter` (SampleRateConverter.h /
+/// .cpp): converts a [Synth]'s stereo output to a target sample
+/// rate through the internal resampler (`InternalResampler`).
+///
+/// When the synth's stereo output rate already equals
+/// [targetSampleRate], upstream's `useSynthDelegate` path bypasses
+/// all conversion and renders straight from the synth; this port
+/// mirrors that (including for the integer overload, which then
+/// stays bit-identical to a direct `Synth.render`).
+///
+/// Timestamp conversions follow upstream exactly: the ratio is
+/// `SAMPLE_RATE / targetSampleRate` with `SAMPLE_RATE` the internal
+/// synth mixing rate (32000 Hz, [mt32emuSampleRate]), not the
+/// synth's analog stereo output rate.
+class SampleRateConverter {
+  /// Creates a converter pulling from [synth], converting to
+  /// [targetSampleRate] at [quality].
+  ///
+  /// Throws [ArgumentError] for a non-positive or NaN target rate
+  /// (upstream divides by it; the ratio would be meaningless).
+  factory SampleRateConverter(
+    Synth synth,
+    double targetSampleRate,
+    SamplerateConversionQuality quality,
+  ) {
+    if (targetSampleRate <= 0 || targetSampleRate.isNaN) {
+      throw ArgumentError.value(
+        targetSampleRate,
+        'targetSampleRate',
+        'must be positive',
+      );
+    }
+    return SampleRateConverter._(synth, targetSampleRate, quality);
+  }
+
+  SampleRateConverter._(
+    Synth synth,
+    double targetSampleRate,
+    SamplerateConversionQuality quality,
+  ) : _synth = synth,
+      _targetSampleRate = targetSampleRate,
+      _synthInternalToTargetSampleRateRatio =
+          mt32emuSampleRate / targetSampleRate,
+      _useSynthDelegate = synth.getStereoOutputSampleRate() == targetSampleRate,
+      _model = _SynthFloatProvider(synth) {
+    if (!_useSynthDelegate) {
+      // Initialized in the body because the model needs the synth
+      // stereo rate, already read for the delegate check above.
+      _model = _createModel(
+        _SynthFloatProvider(synth),
+        synth.getStereoOutputSampleRate().toDouble(),
+        targetSampleRate,
+        quality,
+      );
+    }
+  }
+
+  final Synth _synth;
+  final double _targetSampleRate;
+  final double _synthInternalToTargetSampleRateRatio;
+  final bool _useSynthDelegate;
+  // Non-final: the resampling model replaces the direct provider
+  // in the constructor body when not delegating.
+  FloatSampleProvider _model;
+
+  /// The target (output) sample rate, in Hz.
+  double get targetSampleRate => _targetSampleRate;
+
+  /// Whether output delegates straight to the synth (synth stereo
+  /// output rate == [targetSampleRate] at construction time).
+  bool get useSynthDelegate => _useSynthDelegate;
+
+  /// Fills the first [length] stereo frames of [buffer] at the
+  /// target sample rate with converted float samples pulled from
+  /// the synth (upstream `getOutputSamples(float*, length)`).
+  void getOutputSamples(Float32List buffer, int length) {
+    if (length < 0) {
+      throw ArgumentError.value(length, 'length', 'must not be negative');
+    }
+    if (buffer.length < length * 2) {
+      throw ArgumentError.value(
+        buffer.length,
+        'buffer',
+        'must hold at least length*2 (${length * 2}) samples',
+      );
+    }
+    _model.getOutputSamples(buffer, length);
+  }
+
+  /// Fills the first [length] stereo frames of [buffer] at the
+  /// target sample rate with converted 16-bit samples (upstream
+  /// `getOutputSamples(Bit16s*, length)`).
+  ///
+  /// The delegate path renders integers directly from the synth.
+  /// Otherwise samples are produced as floats in chunks of at most
+  /// [maxSamplesPerRun] frames (upstream `MAX_SAMPLES_PER_RUN`) and
+  /// converted with upstream `Synth::convertSample` semantics.
+  void getOutputSamplesInt(Int16List buffer, int length) {
+    if (length < 0) {
+      throw ArgumentError.value(length, 'length', 'must not be negative');
+    }
+    if (buffer.length < length * 2) {
+      throw ArgumentError.value(
+        buffer.length,
+        'buffer',
+        'must hold at least length*2 (${length * 2}) samples',
+      );
+    }
+    if (_useSynthDelegate) {
+      _synth.render(buffer, length);
+      return;
+    }
+    final floatBuffer = Float32List(maxSamplesPerRun * 2);
+    var remaining = length;
+    var outPos = 0;
+    while (remaining > 0) {
+      final size = remaining < maxSamplesPerRun ? remaining : maxSamplesPerRun;
+      final chunk = Float32List.sublistView(floatBuffer, 0, size * 2);
+      getOutputSamples(chunk, size);
+      for (var i = 0; i < size * 2; i++) {
+        buffer[outPos++] = _convertSampleFloatToInt(chunk[i]);
+      }
+      remaining -= size;
+    }
+  }
+
+  /// Returns the number of samples produced at the internal synth
+  /// sample rate (32000 Hz) that correspond to [outputTimestamp]
+  /// samples at the target sample rate (upstream
+  /// `convertOutputToSynthTimestamp`).
+  double convertOutputToSynthTimestamp(double outputTimestamp) {
+    return outputTimestamp * _synthInternalToTargetSampleRateRatio;
+  }
+
+  /// Returns the number of samples at the target sample rate that
+  /// correspond to [synthTimestamp] samples at the internal synth
+  /// sample rate (32000 Hz) (upstream
+  /// `convertSynthToOutputTimestamp`).
+  double convertSynthToOutputTimestamp(double synthTimestamp) {
+    return synthTimestamp / _synthInternalToTargetSampleRateRatio;
+  }
+
+  /// Returns the [AnalogOutputMode] whose stereo output signal may
+  /// retain its full frequency spectrum at [targetSampleRate]
+  /// (upstream `getBestAnalogOutputMode`): oversampled above the
+  /// accurate rate, accurate above the coarse rate, coarse
+  /// otherwise. Rates use the upstream table
+  /// {digitalOnly: 32000, coarse: 32000, accurate: 48000,
+  /// oversampled: 96000}.
+  static AnalogOutputMode getBestAnalogOutputMode(double targetSampleRate) {
+    if (48000 < targetSampleRate) {
+      return AnalogOutputMode.oversampled;
+    } else if (32000 < targetSampleRate) {
+      return AnalogOutputMode.accurate;
+    }
+    return AnalogOutputMode.coarse;
+  }
+
+  /// Returns the output sample rate supported by this (internal
+  /// resampler) implementation closest to [desiredSampleRate]:
+  /// the desired rate itself when positive, else 0 (upstream
+  /// `getSupportedOutputSampleRate` for the internal-resampler
+  /// build).
+  static double getSupportedOutputSampleRate(double desiredSampleRate) {
+    return desiredSampleRate > 0 ? desiredSampleRate : 0;
+  }
 }

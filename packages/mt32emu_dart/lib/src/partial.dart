@@ -16,12 +16,15 @@
 //
 // Pure-Dart port of Partial.h / Partial.cpp from munt libmt32emu 2.8.4.
 //
-// Integer renderer only: all FloatSample / LA32FloatPartialPair code
-// paths and RendererType switches are dropped; [LA32IntPartialPair] is
-// always used. printDebug is omitted (monitor macros are 0).
+// The renderer is selected at construction from
+// SynthContext.getSelectedRendererType() (upstream floatMode):
+// bit16s uses [LA32IntPartialPair], float uses
+// [LA32FloatPartialPair]. printDebug is omitted (monitor macros are 0).
 
 import 'dart:typed_data';
 
+import 'enumerations.dart';
+import 'la32_float_wave_generator.dart';
 import 'la32_ramp.dart';
 import 'la32_wave_generator.dart';
 import 'partial_context.dart';
@@ -139,9 +142,11 @@ class Partial implements PartialContext {
   final LA32Ramp _cutoffModifierRamp = LA32Ramp();
 
   // TODO: This should be owned by PartialPair
-  // Integer renderer only: LA32IntPartialPair always (upstream selects
-  // by RendererType; the float pair is not ported).
+  // Upstream selects the pair by RendererType at construction; the
+  // unselected pair is kept null/unused so the int path is unchanged.
+  final bool _floatMode;
   final LA32IntPartialPair _la32Pair = LA32IntPartialPair();
+  final LA32FloatPartialPair? _la32FloatPair;
 
   PatchCache? _patchCache;
   // cachebackup owns its srcPartial buffer (see constructor initializer).
@@ -163,6 +168,7 @@ class Partial implements PartialContext {
     final tables = Tables.instance;
     _pulseWidth100To255 = tables.pulseWidth100To255;
     LA32IntPartialPair.initTables(tables);
+    LA32FloatPartialPair.initTables(tables);
     LA32Ramp.initTables(tables);
     TVA.initTables(tables);
     TVF.initTables(tables);
@@ -177,7 +183,11 @@ class Partial implements PartialContext {
 
   Partial(SynthContext synth, int partialIndex)
     : _synth = synth,
-      _partialIndex = partialIndex {
+      _partialIndex = partialIndex,
+      _floatMode = synth.getSelectedRendererType() == RendererType.float,
+      _la32FloatPair = synth.getSelectedRendererType() == RendererType.float
+          ? LA32FloatPartialPair()
+          : null {
     _ensureTables();
     // Initialisation of tva, tvp and tvf uses 'this' pointer
     // and thus should not be in the initializer list to avoid a compiler warning
@@ -231,9 +241,17 @@ class Partial implements PartialContext {
       _poly!.partialDeactivated(this);
     }
     if (isRingModulatingSlave()) {
-      _pair!._la32Pair.deactivate(PairType.slave);
+      if (_floatMode) {
+        _pair!._la32FloatPair!.deactivate(PairType.slave);
+      } else {
+        _pair!._la32Pair.deactivate(PairType.slave);
+      }
     } else {
-      _la32Pair.deactivate(PairType.master);
+      if (_floatMode) {
+        _la32FloatPair!.deactivate(PairType.master);
+      } else {
+        _la32Pair.deactivate(PairType.master);
+      }
       if (hasRingModulatingSlave()) {
         _pair!.deactivate();
         _pair = null;
@@ -278,10 +296,12 @@ class Partial implements PartialContext {
     _leftPanValue = _synth.reversedStereoEnabled ? 14 - panSetting : panSetting;
     _rightPanValue = 14 - _leftPanValue;
 
-    // Integer renderer only: upstream applies getPanFactor() only
-    // when not in floatMode.
-    _leftPanValue = _getPanFactor(_leftPanValue);
-    _rightPanValue = _getPanFactor(_rightPanValue);
+    // Upstream applies getPanFactor() only when not in floatMode;
+    // the float path keeps the 0..14 pan values and divides by 14.
+    if (!_floatMode) {
+      _leftPanValue = _getPanFactor(_leftPanValue);
+      _rightPanValue = _getPanFactor(_rightPanValue);
+    }
 
     // SEMI-CONFIRMED: From sample analysis:
     // Found that timbres with 3 or 4 partials (i.e. one using two partial pairs) are mixed in two different ways.
@@ -332,39 +352,74 @@ class Partial implements PartialContext {
     _tvp.reset(part, _patchCache!.partialParam!);
     _tvf.reset(_patchCache!.partialParam!, _tvp.getBasePitch());
 
-    PairType pairType;
-    LA32IntPartialPair useLA32Pair;
-    if (isRingModulatingSlave()) {
-      pairType = PairType.slave;
-      useLA32Pair = _pair!._la32Pair;
+    if (_floatMode) {
+      PairType pairType;
+      LA32FloatPartialPair useLA32Pair;
+      if (isRingModulatingSlave()) {
+        pairType = PairType.slave;
+        useLA32Pair = _pair!._la32FloatPair!;
+      } else {
+        pairType = PairType.master;
+        _la32FloatPair!.init(hasRingModulatingSlave(), _mixType == 1);
+        useLA32Pair = _la32FloatPair;
+      }
+      if (isPCM()) {
+        useLA32Pair.initPCM(
+          pairType,
+          _synth.pcmROMData,
+          _pcmWave!.addr,
+          _pcmWave!.len,
+          _pcmWave!.loop,
+        );
+      } else {
+        useLA32Pair.initSynth(
+          pairType,
+          (_patchCache!.waveform & 1) != 0,
+          _pulseWidthVal,
+          _patchCache!.srcPartial.tvf.resonance + 1,
+        );
+      }
+      // Ensure that the first update always fires by setting the sentinels.
+      _currentAmpRampValue = _currentCutoffModifier = 0xFFFFFFFF;
+      _currentPitch = _currentAmpRampValue & 0xFFFF;
+      if (!hasRingModulatingSlave()) {
+        _la32FloatPair!.deactivate(PairType.slave);
+      }
     } else {
-      pairType = PairType.master;
-      _la32Pair.init(hasRingModulatingSlave(), _mixType == 1);
-      useLA32Pair = _la32Pair;
-    }
-    if (isPCM()) {
-      useLA32Pair.initPCM(
-        pairType,
-        _synth.pcmROMData,
-        _pcmWave!.addr,
-        _pcmWave!.len,
-        _pcmWave!.loop,
-      );
-    } else {
-      useLA32Pair.initSynth(
-        pairType,
-        (_patchCache!.waveform & 1) != 0,
-        _pulseWidthVal,
-        _patchCache!.srcPartial.tvf.resonance + 1,
-      );
-    }
-    // Ensure that the first update always fires by setting the sentinels.
-    // The ramp values never exceed MAX_CURRENT. The pitch is clamped down to 59392.
-    // Bit32u ~0 upstream for amp/cutoff; Bit16u truncation for pitch.
-    _currentAmpRampValue = _currentCutoffModifier = 0xFFFFFFFF;
-    _currentPitch = _currentAmpRampValue & 0xFFFF;
-    if (!hasRingModulatingSlave()) {
-      _la32Pair.deactivate(PairType.slave);
+      PairType pairType;
+      LA32IntPartialPair useLA32Pair;
+      if (isRingModulatingSlave()) {
+        pairType = PairType.slave;
+        useLA32Pair = _pair!._la32Pair;
+      } else {
+        pairType = PairType.master;
+        _la32Pair.init(hasRingModulatingSlave(), _mixType == 1);
+        useLA32Pair = _la32Pair;
+      }
+      if (isPCM()) {
+        useLA32Pair.initPCM(
+          pairType,
+          _synth.pcmROMData,
+          _pcmWave!.addr,
+          _pcmWave!.len,
+          _pcmWave!.loop,
+        );
+      } else {
+        useLA32Pair.initSynth(
+          pairType,
+          (_patchCache!.waveform & 1) != 0,
+          _pulseWidthVal,
+          _patchCache!.srcPartial.tvf.resonance + 1,
+        );
+      }
+      // Ensure that the first update always fires by setting the sentinels.
+      // The ramp values never exceed MAX_CURRENT. The pitch is clamped down to 59392.
+      // Bit32u ~0 upstream for amp/cutoff; Bit16u truncation for pitch.
+      _currentAmpRampValue = _currentCutoffModifier = 0xFFFFFFFF;
+      _currentPitch = _currentAmpRampValue & 0xFFFF;
+      if (!hasRingModulatingSlave()) {
+        _la32Pair.deactivate(PairType.slave);
+      }
     }
   }
 
@@ -586,12 +641,84 @@ class Partial implements PartialContext {
     return true;
   }
 
+  bool _generateNextSampleFloat(LA32FloatPartialPair la32PairImpl) {
+    if (!_tva.isPlaying() || !la32PairImpl.isActive(PairType.master)) {
+      deactivate();
+      return false;
+    }
+    if (_updateAmp()) la32PairImpl.setAmp(PairType.master, _getAmpValue());
+    if (_updatePitch()) {
+      la32PairImpl.setPitch(PairType.master, _currentPitch);
+    }
+    if (_updateCutoff()) {
+      la32PairImpl.setCutoff(PairType.master, _getCutoffValue());
+    }
+    la32PairImpl.generateNextSample(PairType.master);
+    if (hasRingModulatingSlave()) {
+      if (_pair!._updateAmp()) {
+        la32PairImpl.setAmp(PairType.slave, _pair!._getAmpValue());
+      }
+      if (_pair!._updatePitch()) {
+        la32PairImpl.setPitch(PairType.slave, _pair!._currentPitch);
+      }
+      if (_pair!._updateCutoff()) {
+        la32PairImpl.setCutoff(PairType.slave, _pair!._getCutoffValue());
+      }
+      la32PairImpl.generateNextSample(PairType.slave);
+      if (!_pair!._tva.isPlaying() || !la32PairImpl.isActive(PairType.slave)) {
+        _pair!.deactivate();
+        if (_mixType == 2) {
+          deactivate();
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  void _produceAndMixSampleFloat(
+    Float32List leftBuf,
+    Float32List rightBuf,
+    int index,
+    LA32FloatPartialPair la32FloatPair,
+  ) {
+    final sample = la32FloatPair.nextOutSample();
+    leftBuf[index] += sample * _leftPanValue / 14.0;
+    rightBuf[index] += sample * _rightPanValue / 14.0;
+  }
+
+  bool _doProduceOutputFloat(
+    Float32List leftBuf,
+    Float32List rightBuf,
+    int length,
+    LA32FloatPartialPair la32PairImpl,
+  ) {
+    if (!_canProduceOutput()) return false;
+    alreadyOutputed = true;
+    for (_sampleNum = 0; _sampleNum < length; _sampleNum++) {
+      if (!_generateNextSampleFloat(la32PairImpl)) break;
+      _produceAndMixSampleFloat(leftBuf, rightBuf, _sampleNum, la32PairImpl);
+    }
+    _sampleNum = 0;
+    return true;
+  }
+
   // Returns true only if data written to buffer
   // These functions produce processed stereo samples
   // made from combining this single partial with its pair, if it has one.
-  // Integer renderer only: upstream's float overload is not ported.
   bool produceOutput(Int16List leftBuf, Int16List rightBuf, int length) {
+    if (_floatMode) return false;
     return _doProduceOutput(leftBuf, rightBuf, length, _la32Pair);
+  }
+
+  /// Float counterpart of [produceOutput] (upstream float overload).
+  bool produceOutputFloat(
+    Float32List leftBuf,
+    Float32List rightBuf,
+    int length,
+  ) {
+    if (!_floatMode) return false;
+    return _doProduceOutputFloat(leftBuf, rightBuf, length, _la32FloatPair!);
   }
 
   bool shouldReverb() {

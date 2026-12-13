@@ -21,15 +21,17 @@
 /// munt-shaped API underneath it. [RomImage]/[identifyRom] handle
 /// ROM validation; [ReportHandler] receives synth events.
 ///
-/// Scope notes (v0.1): integer renderer at the native 32 kHz rate
-/// with the digital-only output path (no float renderer, analog LPF
-/// modes, or internal sample-rate conversion yet).
+/// Rendering options: integer (Bit16s) and float renderers, all
+/// four analog output modes (digital-only 32 kHz, coarse 32 kHz,
+/// accurate 48 kHz, oversampled 96 kHz), and arbitrary output rates
+/// via [SampleRateConverter].
 library;
 
 export 'src/enumerations.dart';
 export 'src/midi_stream_parser.dart' hide maxStreamBufferSize, sysexBufferSize;
 export 'src/mt32_synth.dart';
 export 'src/report_handler.dart';
+export 'src/sample_rate_converter.dart';
 export 'src/rom_info.dart';
 export 'src/structures.dart';
 export 'src/synth.dart' hide clipSampleEx, muteSampleBuffer;

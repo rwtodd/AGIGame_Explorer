@@ -60,20 +60,34 @@ RomInfo _fakeInfo(RomType type, String shortName) {
   return null;
 }
 
-Synth _openedSynth(({String controlRom, String pcmRom}) roms) {
+Synth _openedSynth(
+  ({String controlRom, String pcmRom}) roms, {
+  AnalogOutputMode analogOutputMode = AnalogOutputMode.digitalOnly,
+  RendererType? rendererType,
+}) {
   final synth = Synth();
+  if (rendererType != null) synth.selectRendererType(rendererType);
   final control = RomImage.fromBytes(
     Uint8List.fromList(File(roms.controlRom).readAsBytesSync()),
   );
   final pcm = RomImage.fromBytes(
     Uint8List.fromList(File(roms.pcmRom).readAsBytesSync()),
   );
-  expect(synth.open(control, pcm), isTrue);
+  expect(synth.open(control, pcm, analogOutputMode: analogOutputMode), isTrue);
   return synth;
 }
 
 int _peak(Int16List samples) {
   var peak = 0;
+  for (final s in samples) {
+    final a = s.abs();
+    if (a > peak) peak = a;
+  }
+  return peak;
+}
+
+double _peakFloat(Float32List samples) {
+  var peak = 0.0;
   for (final s in samples) {
     final a = s.abs();
     if (a > peak) peak = a;
@@ -94,6 +108,9 @@ void main() {
       final stream = Int16List(200)..fillRange(0, 200, 12345);
       synth.render(stream, 100);
       expect(stream.every((s) => s == 0), isTrue);
+      final floatStream = Float32List(200)..fillRange(0, 200, 0.5);
+      synth.renderFloat(floatStream, 100);
+      expect(floatStream.every((s) => s == 0.0), isTrue);
       // Unopened render does not advance the sample counter (upstream).
       expect(synth.getRenderedSampleCount(), 0);
       expect(synth.getStereoOutputSampleRate(), 32000);
@@ -132,18 +149,41 @@ void main() {
       expect(synth.setMIDIEventQueueSize(1), 1);
     });
 
-    test('unsupported modes throw ArgumentError', () {
+    test('renderer selection and sample-rate helpers', () {
       final synth = Synth();
+      // Selecting the float renderer pre-open no longer throws; it
+      // takes effect at open (upstream selectRendererType).
+      synth.selectRendererType(RendererType.float);
+      expect(synth.getSelectedRendererType(), RendererType.float);
+      synth.selectRendererType(RendererType.bit16s);
+      expect(synth.getSelectedRendererType(), RendererType.bit16s);
+      // SAMPLE_RATES table: {32000, 32000, 48000, 96000}.
       expect(
-        () => synth.selectRendererType(RendererType.float),
-        throwsArgumentError,
+        Synth.stereoOutputSampleRateForMode(AnalogOutputMode.digitalOnly),
+        32000,
       );
-      expect(() => synth.setStereoOutputSamplerate(44100), throwsArgumentError);
-      synth.setStereoOutputSamplerate(0); // No-op sentinel.
       expect(
-        () => Synth.getStereoOutputSampleRateForMode(AnalogOutputMode.accurate),
-        throwsArgumentError,
+        Synth.stereoOutputSampleRateForMode(AnalogOutputMode.coarse),
+        32000,
       );
+      expect(
+        Synth.stereoOutputSampleRateForMode(AnalogOutputMode.accurate),
+        48000,
+      );
+      expect(
+        Synth.stereoOutputSampleRateForMode(AnalogOutputMode.oversampled),
+        96000,
+      );
+      expect(
+        Synth.getStereoOutputSampleRateForMode(AnalogOutputMode.accurate),
+        48000,
+      );
+      // Synth.convertSample (Synth.h), both directions.
+      expect(Synth.convertSampleToFloat(16384), 0.5);
+      expect(Synth.convertSampleToFloat(-32768), -1.0);
+      expect(Synth.convertSampleToInt(0.5), 16384);
+      expect(Synth.convertSampleToInt(-1.0), -32768);
+      expect(Synth.convertSampleToInt(2.0), 32767);
     });
 
     test('clipSampleEx and checksum helpers', () {
@@ -221,6 +261,69 @@ void main() {
       final quiet = peakFor(5);
       expect(loud, greaterThan(500));
       expect(quiet, lessThan(loud));
+    }, skip: skipReason);
+
+    test('analog output modes open at their output rates', () {
+      const expected = {
+        AnalogOutputMode.digitalOnly: 32000,
+        AnalogOutputMode.coarse: 32000,
+        AnalogOutputMode.accurate: 48000,
+        AnalogOutputMode.oversampled: 96000,
+      };
+      expected.forEach((mode, rate) {
+        final s = _openedSynth(roms!, analogOutputMode: mode);
+        expect(s.getStereoOutputSampleRate(), rate, reason: '$mode');
+        expect(s.getActualStereoOutputSamplerate(), rate, reason: '$mode');
+        expect(s.getAnalogOutputMode(), mode);
+        s.setMIDIDelayMode(MidiDelayMode.immediate);
+        expect(s.playMsg(0x91 | (60 << 8) | (100 << 16)), isTrue);
+        // 0.5 s at the mode's output rate.
+        final frames = rate ~/ 2;
+        final out = Int16List(frames * 2);
+        s.render(out, frames);
+        expect(_peak(out), greaterThan(100), reason: '$mode render');
+        s.close();
+      });
+    }, skip: skipReason);
+
+    test('float renderer: renderFloat and int render are non-silent', () {
+      const frames = 16000;
+      double renderFloatPeak() {
+        final s = _openedSynth(roms!, rendererType: RendererType.float);
+        s.setMIDIDelayMode(MidiDelayMode.immediate);
+        expect(s.playMsg(0x91 | (60 << 8) | (100 << 16)), isTrue);
+        final out = Float32List(frames * 2);
+        s.renderFloat(out, frames);
+        final peak = _peakFloat(out);
+        s.close();
+        return peak;
+      }
+
+      int renderIntPeakOnFloatSynth() {
+        final s = _openedSynth(roms!, rendererType: RendererType.float);
+        s.setMIDIDelayMode(MidiDelayMode.immediate);
+        expect(s.playMsg(0x91 | (60 << 8) | (100 << 16)), isTrue);
+        final out = Int16List(frames * 2);
+        s.render(out, frames);
+        final peak = _peak(out);
+        s.close();
+        return peak;
+      }
+
+      double renderFloatPeakOnIntSynth() {
+        final s = _openedSynth(roms!);
+        s.setMIDIDelayMode(MidiDelayMode.immediate);
+        expect(s.playMsg(0x91 | (60 << 8) | (100 << 16)), isTrue);
+        final out = Float32List(frames * 2);
+        s.renderFloat(out, frames);
+        final peak = _peakFloat(out);
+        s.close();
+        return peak;
+      }
+
+      expect(renderFloatPeak(), greaterThan(0.001));
+      expect(renderIntPeakOnFloatSynth(), greaterThan(100));
+      expect(renderFloatPeakOnIntSynth(), greaterThan(0.001));
     }, skip: skipReason);
   });
 }

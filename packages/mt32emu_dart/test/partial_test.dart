@@ -15,7 +15,8 @@ import 'package:test/test.dart';
 // tva_test.dart), extended with mt32ram / pcmWaves / pcmROMData and the
 // real PartialManager (getPartialCount() == 4 keeps its table small).
 // Poly is the real ported class.
-class FakeSynth implements SynthContext {
+class FakeSynth extends SynthContext {
+  final RendererType rendererType;
   @override
   final MemParams mt32ram;
   final ControlROMFeatureSet features = ControlROMFeatureSet();
@@ -27,7 +28,15 @@ class FakeSynth implements SynthContext {
   @override
   late PartialManager partialManager;
 
-  FakeSynth(this.mt32ram, this._pcmWaves, this._pcmROMData);
+  FakeSynth(
+    this.mt32ram,
+    this._pcmWaves,
+    this._pcmROMData, {
+    this.rendererType = RendererType.bit16s,
+  });
+
+  @override
+  RendererType getSelectedRendererType() => rendererType;
 
   @override
   SystemParam get system => mt32ram.system;
@@ -74,7 +83,7 @@ class FakeSynth implements SynthContext {
   void voicePartStateChanged(int partNum, bool activated) {}
 }
 
-class FakePart implements PartContext {
+class FakePart extends PartContext {
   final FakeSynth synth;
   final PatchTemp patchTemp;
   int volume = 100;
@@ -118,12 +127,17 @@ class Rig {
   late final Poly poly;
   late final Partial partial;
 
-  Rig() {
+  Rig({bool floatMode = false}) {
     memParams.system.masterVol = 100;
     for (var i = 0; i < pcmROMData.length; i++) {
       pcmROMData[i] = 10000;
     }
-    synth = FakeSynth(memParams, pcmWaves, pcmROMData);
+    synth = FakeSynth(
+      memParams,
+      pcmWaves,
+      pcmROMData,
+      rendererType: floatMode ? RendererType.float : RendererType.bit16s,
+    );
     synth.partsList = List<Part>.generate(9, (i) => Part(synth, i));
     partialManager = PartialManager(synth);
     synth.partialManager = partialManager;
@@ -280,6 +294,88 @@ void main() {
     expect(rig.partial.produceOutput(left, right, 512), isTrue);
     expect(left.any((s) => s != 0), isTrue);
     expect(right.any((s) => s != 0), isTrue);
+  });
+
+  double peakOf(Float32List buf) {
+    var peak = 0.0;
+    for (final s in buf) {
+      expect(s.isFinite, isTrue);
+      if (s.abs() > peak) peak = s.abs();
+    }
+    return peak;
+  }
+
+  test('float synth (square) partial renders bounded non-silent output', () {
+    final rig = Rig(floatMode: true);
+    // Observable manager slot, as in the deactivate bookkeeping test.
+    expect(rig.partialManager.allocPartial(0), isNotNull);
+    rig.start(rig.makeCache());
+    expect(rig.partial.isPCM(), isFalse);
+
+    final left = Float32List(512);
+    final right = Float32List(512);
+    expect(rig.partial.produceOutputFloat(left, right, 512), isTrue);
+    expect(rig.partial.alreadyOutputed, isTrue);
+    // Upstream float pair scale is unity (~0..1 before pan/0.25).
+    expect(peakOf(left), inInclusiveRange(0.001, 2.0));
+    expect(peakOf(right), inInclusiveRange(0.001, 2.0));
+
+    // Int overload is rejected in float mode (upstream).
+    expect(
+      rig.partial.produceOutput(Int16List(16), Int16List(16), 16),
+      isFalse,
+    );
+
+    // Deactivate bookkeeping unchanged in float mode.
+    rig.partial.deactivate();
+    expect(rig.partial.isActive(), isFalse);
+    expect(rig.partialManager.inactivePartialCount, 4);
+    expect(rig.partialManager.inactivePartials[3], 2);
+  });
+
+  test('float PCM partial renders non-silent output', () {
+    final rig = Rig(floatMode: true);
+    final struct = ControlROMPCMStruct(
+      pos: 0,
+      len: 1024,
+      pitchLSB: 13,
+      pitchMSB: 145,
+    );
+    rig.pcmWaves[5] = PCMWaveEntry(
+      addr: 0,
+      len: 1024,
+      loop: true,
+      controlROMPCMStruct: struct,
+    );
+    rig.pcmROMData.fillRange(0, rig.pcmROMData.length, 30000);
+    rig.start(rig.makeCache(pcm: true));
+    expect(rig.partial.isPCM(), isTrue);
+
+    final left = Float32List(512);
+    final right = Float32List(512);
+    expect(rig.partial.produceOutputFloat(left, right, 512), isTrue);
+    // PCM peak sits just under the synth threshold at this TVA level;
+    // require clearly non-silent but bounded.
+    expect(peakOf(left), greaterThan(0.0));
+    expect(peakOf(left), lessThan(2.0));
+    expect(peakOf(right), greaterThan(0.0));
+    expect(peakOf(right), lessThan(2.0));
+  });
+
+  test('PartialManager.produceOutputFloat delegates to the partial', () {
+    final rig = Rig(floatMode: true);
+    final mgrPartial = rig.partialManager.partialTable[2];
+    final poly = Poly();
+    poly.setPart(rig.part);
+    poly.reset(60, 64, true, [mgrPartial, null, null, null]);
+    mgrPartial.activate(0);
+    mgrPartial.startPartial(rig.part, poly, rig.makeCache(), null, null);
+
+    final left = Float32List(256);
+    final right = Float32List(256);
+    expect(rig.partialManager.produceOutputFloat(2, left, right, 256), isTrue);
+    expect(peakOf(left), inInclusiveRange(0.001, 2.0));
+    expect(peakOf(right), inInclusiveRange(0.001, 2.0));
   });
 
   test('shouldReverb follows patchCache.reverb', () {
