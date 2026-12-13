@@ -1,7 +1,20 @@
 # Dart MT-32 (LGPL) + OPL2 library plan
 
-Status: approved 2026-12-08. Goal: persist this plan, then implement
-Phases 0–3, committing after each phase.
+Status: Phases 0–3 implemented 2026-12-08 (commits `2b0fe09`,
+`7b3932e`, `1cb98fe`, `e8c8122`, `416aecc`, `1d3be0a`, `e09ae59`,
+and the Phase 3 final-batch commit). Phases 4–6 remain.
+
+Phase 3 result note: the Dart port renders through the public
+`Mt32Synth` API at native 32 kHz. Measured against FFI munt 2.8.4
+(CM-32L ROMs, `test/oracle_dart_vs_ffi_test.dart`): single-note
+correlation 0.99975 (rmsError 14.1 LSB, peak error 66/2532),
+combined-script correlation 0.987 — inside the oracle's own
+in-process noise band (0.979, from munt's unseeded libc `rand()`
+TVP jitter). Known v0.1 scope limits, all documented in-file:
+integer renderer + digital-only output only (no float renderer,
+analog LPF modes, or internal SRC), `dumpSysexBank`/`loadSysexFile`
+deferred, and the TVP jitter uses a per-instance seeded PRNG
+(deterministic across fresh Dart synths, unlike upstream).
 
 ## Goal
 

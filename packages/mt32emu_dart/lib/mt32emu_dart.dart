@@ -13,15 +13,26 @@
 //
 // Pure-Dart port of munt libmt32emu 2.8.4. See README.md.
 
-/// Pure-Dart port of munt's libmt32emu (Roland MT-32 emulation).
+/// Pure-Dart port of munt's libmt32emu (Roland MT-32 / CM-32L /
+/// LAPC-I emulation), LGPL-2.1-or-later.
 ///
-/// The synth itself lands in Phase 3 steps 3-6 of
-/// `doc/mt32_opl_dart_libraries_plan.md` (flutter_agigame); ROM
-/// identification is already public because host applications need
-/// it to select and validate user-supplied ROM images.
+/// Most users want [Mt32Synth]: supply your own ROM images, send
+/// MIDI, render 32 kHz stereo Int16 PCM. [Synth] is the full
+/// munt-shaped API underneath it. [RomImage]/[identifyRom] handle
+/// ROM validation; [ReportHandler] receives synth events.
+///
+/// Scope notes (v0.1): integer renderer at the native 32 kHz rate
+/// with the digital-only output path (no float renderer, analog LPF
+/// modes, or internal sample-rate conversion yet).
 library;
 
+export 'src/enumerations.dart';
+export 'src/midi_stream_parser.dart' hide maxStreamBufferSize, sysexBufferSize;
+export 'src/mt32_synth.dart';
+export 'src/report_handler.dart';
 export 'src/rom_info.dart';
+export 'src/structures.dart';
+export 'src/synth.dart' hide clipSampleEx, muteSampleBuffer;
 
 /// Upstream munt version this package ports.
 const String mt32emuUpstreamVersion = '2.8.4';
