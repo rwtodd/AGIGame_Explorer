@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_agigame/audio/agi_sound_player.dart';
+import 'package:flutter_agigame/audio/midi/mt32_synth_session.dart';
 import 'package:flutter_agigame/domain/sierra_game_session.dart';
 import 'package:flutter_agigame/engine/agi_game_engine.dart';
 import 'package:flutter_agigame/loader/resource_loader.dart';
@@ -135,6 +136,8 @@ class _GameScreenState extends ConsumerState<GameScreen> {
           sci.setSynthesizerConfig(initSettings.audio.toSynthesizerConfig());
           sci.setSciMusicDevice(initSettings.audio.sciMusicDevice);
           sci.setMt32RomDirectory(initSettings.audio.mt32RomDirectory);
+          sci.setMt32Backend(
+              SciMt32Backend.fromName(initSettings.audio.mt32Backend));
           sci.setUnditheredPictures(!initSettings.display.sciEnableDithering);
         }
       }
@@ -167,6 +170,11 @@ class _GameScreenState extends ConsumerState<GameScreen> {
           // Live MT-32 ROM directory (next MT-32 sound start).
           if (previous?.audio.mt32RomDirectory != next.audio.mt32RomDirectory) {
             _sciEngine?.setMt32RomDirectory(next.audio.mt32RomDirectory);
+          }
+          // Live MT-32 backend (kernel disposes the live session).
+          if (previous?.audio.mt32Backend != next.audio.mt32Backend) {
+            _sciEngine?.setMt32Backend(
+                SciMt32Backend.fromName(next.audio.mt32Backend));
           }
         },
       );

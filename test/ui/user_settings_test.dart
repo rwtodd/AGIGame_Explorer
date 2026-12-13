@@ -139,6 +139,30 @@ void main() {
       );
     });
 
+    test('mt32Backend round-trips; missing/unknown values give dart', () {
+      expect(const AgiAudioSettings().mt32Backend, 'dart');
+
+      const original = AgiAudioSettings(mt32Backend: 'ffi');
+      final json = original.toJson();
+      expect(json['mt32Backend'], 'ffi');
+      expect(AgiAudioSettings.fromJson(json).mt32Backend, 'ffi');
+      expect(original.copyWith(mt32Backend: 'dart').mt32Backend, 'dart');
+      expect(original.copyWith().mt32Backend, 'ffi');
+
+      // Pre-Phase-5 settings file: key missing -> dart default.
+      final legacyJson = Map<String, dynamic>.from(json)
+        ..remove('mt32Backend');
+      expect(AgiAudioSettings.fromJson(legacyJson).mt32Backend, 'dart');
+
+      // Unknown/malformed values -> dart, never throws.
+      final badJson = Map<String, dynamic>.from(json)
+        ..['mt32Backend'] = 'native';
+      expect(AgiAudioSettings.fromJson(badJson).mt32Backend, 'dart');
+      final numJson = Map<String, dynamic>.from(json)
+        ..['mt32Backend'] = 42;
+      expect(AgiAudioSettings.fromJson(numJson).mt32Backend, 'dart');
+    });
+
     test('FM settings round-trip by name and map through to config', () {
       const original = AgiAudioSettings(
         soundMode: AgiSoundMode.fm,

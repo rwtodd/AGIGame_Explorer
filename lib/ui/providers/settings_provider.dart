@@ -167,6 +167,14 @@ class SettingsNotifier extends Notifier<AgiUserSettings> {
     _saveSettings();
   }
 
+  /// Updates the MT-32 emulation backend ('dart' or 'ffi').
+  void setMt32Backend(String backend) {
+    state = state.copyWith(
+      audio: state.audio.copyWith(mt32Backend: backend),
+    );
+    _saveSettings();
+  }
+
   /// Updates synthesizer DSP parameters.
   void setSynthesizerConfig(SynthesizerConfig config) {
     AgiSoundMode soundMode = state.audio.soundMode;

@@ -5,7 +5,9 @@ import 'dart:math';
 import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter_agigame/audio/agi_sound_player.dart';
+import 'package:flutter_agigame/audio/midi/dart_mt32_session.dart';
 import 'package:flutter_agigame/audio/midi/mt32_roms.dart';
+import 'package:flutter_agigame/audio/midi/mt32_synth_session.dart';
 import 'package:flutter_agigame/audio/midi/mt32emu_ffi.dart';
 import 'package:flutter_agigame/audio/midi/sci_mt32_driver.dart';
 import 'package:flutter_agigame/audio/midi/sci_mt32_patch.dart';
@@ -361,6 +363,22 @@ class SciKernel {
     _mt32RomsReason = null;
   }
 
+  /// MT-32 emulation backend (settings value): the pure-Dart
+  /// mt32emu_dart port by default (Phase 5), or the FFI libmt32emu
+  /// session kept selectable during the soak for A/B comparison.
+  /// Changing it disposes any live session so the next sound start
+  /// opens the other backend.
+  SciMt32Backend _mt32Backend = SciMt32Backend.dart;
+  SciMt32Backend get mt32Backend => _mt32Backend;
+  set mt32Backend(SciMt32Backend backend) {
+    if (_mt32Backend == backend) return;
+    _mt32Backend = backend;
+    // Stop any source rendering through the old session before it
+    // is disposed (its dispose only sends all-notes-off).
+    _clearActiveAdLibSource();
+    disposeMt32();
+  }
+
   /// The currently playing MT-32 PCM source, or null when another
   /// device is active. Exposed for tests and the debug UI. Only one
   /// of this, [_activeAdLibSource], and [_activeSampleSource] is
@@ -397,7 +415,7 @@ class SciKernel {
   /// [_mt32Driver] (one session = synth + driver + patch dump);
   /// created once per (volumeManager, patch) and reused across
   /// sounds/loops/seeks within a game, disposed via [disposeMt32].
-  Mt32EmuSynth? _mt32Synth;
+  Mt32SynthSession? _mt32Synth;
 
   /// The kernel-owned MT-32 driver for the current session. The
   /// patch dump ([SciMt32Driver.open]) runs EXACTLY ONCE, when the
@@ -589,7 +607,7 @@ class SciKernel {
   /// Any failure (library, ROMs, open) stores its reason in
   /// [mt32FallbackReason] and returns null. ROM discovery is cached
   /// from the first attempt.
-  ({Mt32EmuSynth synth, SciMt32Driver driver, SciMt32Patch patch})?
+  ({Mt32SynthSession synth, SciMt32Driver driver, SciMt32Patch patch})?
       _ensureMt32Session(SciMt32Patch patch) {
     final vol = volumeManager;
     final existingSynth = _mt32Synth;
@@ -626,12 +644,17 @@ class SciKernel {
       return null;
     }
     try {
-      final bindings = Mt32EmuLibrary.load();
-      final synth = Mt32EmuSynth.open(
-        bindings: bindings,
-        controlRomPath: roms.controlPath,
-        pcmRomPath: roms.pcmPath,
-      );
+      final Mt32SynthSession synth = switch (_mt32Backend) {
+        SciMt32Backend.dart => DartMt32Session.open(
+            controlRomPath: roms.controlPath,
+            pcmRomPath: roms.pcmPath,
+          ),
+        SciMt32Backend.ffi => Mt32EmuSynth.open(
+            bindings: Mt32EmuLibrary.load(),
+            controlRomPath: roms.controlPath,
+            pcmRomPath: roms.pcmPath,
+          ),
+      };
       // The one and only patch dump for this session.
       final driver = SciMt32Driver(patch: patch, sink: synth)..open();
       _mt32Synth = synth;

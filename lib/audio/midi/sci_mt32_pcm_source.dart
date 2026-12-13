@@ -9,7 +9,7 @@
 // driver sends all-notes-off once, then tailTicks of tail.
 //
 // Ownership: this source does NOT own or dispose the shared
-// [Mt32EmuSynth] (the kernel owns that session); [dispose] only
+// [Mt32SynthSession] (the kernel owns that session); [dispose] only
 // sends all-notes-off via the driver when the source was ever
 // opened, never freeing the synth.
 //
@@ -43,7 +43,7 @@
 
 import 'dart:typed_data';
 
-import 'package:flutter_agigame/audio/midi/mt32emu_ffi.dart';
+import 'package:flutter_agigame/audio/midi/mt32_synth_session.dart';
 import 'package:flutter_agigame/audio/midi/sci_mt32_driver.dart';
 import 'package:flutter_agigame/audio/midi/sci_mt32_patch.dart';
 import 'package:flutter_agigame/audio/pcm_resampler.dart';
@@ -69,7 +69,7 @@ class SciMt32PcmSource extends PcmSource {
   /// session creation, NOT by this source; [reset] never re-dumps.
   final SciMt32Driver driver;
 
-  final Mt32EmuSynth synth;
+  final Mt32SynthSession synth;
   final int outputSampleRate;
   final int tailTicks;
   int _masterVolume;
@@ -399,13 +399,16 @@ class SciMt32PcmSource extends PcmSource {
 
   /// The shared synth (owned by the kernel; this source never
   /// disposes it).
-  Mt32EmuSynth get debugSynth => synth;
+  Mt32SynthSession get debugSynth => synth;
 
   /// Sends all-notes-off when the source was ever opened. Does NOT
-  /// dispose the shared synth.
+  /// dispose the shared synth. Idempotent: the kernel clears its
+  /// ref on a backend switch and the player disposes again at
+  /// teardown, by which time the session may already be gone.
   @override
   void dispose() {
     if (_everOpened) {
+      _everOpened = false;
       driver.allNotesOff();
     }
   }

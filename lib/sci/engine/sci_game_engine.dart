@@ -6,6 +6,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:flutter_agigame/audio/agi_sound_player.dart';
+import 'package:flutter_agigame/audio/midi/mt32_synth_session.dart';
 import 'package:flutter_agigame/audio/opl/sci_adlib_driver.dart';
 import 'package:flutter_agigame/audio/pcm_synthesizer.dart';
 import 'package:flutter_agigame/core/constants/ega_colors.dart';
@@ -69,6 +70,14 @@ class SciGameEngine extends ChangeNotifier implements SierraGameSession {
   /// start (synth opens lazily).
   void setMt32RomDirectory(String dir) {
     kernel.mt32RomDirectory = dir;
+    notifyListeners();
+  }
+
+  /// Forwards the MT-32 backend choice to the kernel and notifies
+  /// listeners. The kernel disposes any live session so the next
+  /// MT-32 sound start opens the newly selected backend.
+  void setMt32Backend(SciMt32Backend backend) {
+    kernel.mt32Backend = backend;
     notifyListeners();
   }
 

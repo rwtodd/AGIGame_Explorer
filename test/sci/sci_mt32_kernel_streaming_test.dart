@@ -21,7 +21,10 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_agigame/audio/agi_sound_player.dart';
+import 'package:flutter_agigame/audio/midi/dart_mt32_session.dart';
 import 'package:flutter_agigame/audio/midi/mt32_roms.dart';
+import 'package:flutter_agigame/audio/midi/mt32_synth_session.dart';
+import 'package:flutter_agigame/audio/midi/mt32emu_ffi.dart';
 import 'package:flutter_agigame/audio/midi/sci_mt32_pcm_source.dart';
 import 'package:flutter_agigame/audio/midi/sci_mt32_patch.dart';
 import 'package:flutter_agigame/sci/engine/sci_kernel.dart';
@@ -332,6 +335,67 @@ void main() {
       final secondPeak = _peak(
           _renderSource(kernel.activeMt32Source!, 44100));
       expect(secondPeak, greaterThan(1000));
+    });
+
+    // Phase 5: backend selection. Dart is the default and needs no
+    // dylib; FFI stays selectable for the soak.
+    test('default backend is dart and opens a DartMt32Session', () async {
+      if (_locateRomDir() == null) {
+        markTestSkipped('MT-32 ROMs not found');
+        return;
+      }
+      expect(kernel.mt32Backend, SciMt32Backend.dart);
+      kernel.mt32RomDirectory = _locateRomDir()!;
+      kernel.sciMusicDevice = SciMusicDevice.mt32;
+      play();
+      await settle();
+      expect(kernel.activeMt32Source, isNotNull);
+      expect(kernel.activeMt32Source!.debugSynth, isA<DartMt32Session>());
+      expect(kernel.mt32FallbackReason, isNull);
+      final peak = _peak(_renderSource(kernel.activeMt32Source!, 44100));
+      expect(peak, greaterThan(1000));
+    });
+
+    test('ffi backend opens an Mt32EmuSynth session', () async {
+      if (_skipIfNoLibraryOrRoms()) return;
+      kernel.mt32Backend = SciMt32Backend.ffi;
+      kernel.mt32RomDirectory = _locateRomDir()!;
+      kernel.sciMusicDevice = SciMusicDevice.mt32;
+      play();
+      await settle();
+      expect(kernel.activeMt32Source, isNotNull);
+      expect(kernel.activeMt32Source!.debugSynth, isA<Mt32EmuSynth>());
+      final peak = _peak(_renderSource(kernel.activeMt32Source!, 44100));
+      expect(peak, greaterThan(1000));
+    });
+
+    test('switching backend disposes the live session', () async {
+      if (_locateRomDir() == null) {
+        markTestSkipped('MT-32 ROMs not found');
+        return;
+      }
+      kernel.mt32RomDirectory = _locateRomDir()!;
+      kernel.sciMusicDevice = SciMusicDevice.mt32;
+      play();
+      await settle();
+      expect(kernel.mt32SynthOpen, isTrue);
+      final dartSynth = kernel.activeMt32Source!.debugSynth;
+      kernel.mt32Backend = SciMt32Backend.ffi;
+      expect(kernel.mt32SynthOpen, isFalse);
+      expect(
+        () => dartSynth.renderInt16(Int16List(2), 1),
+        throwsStateError,
+      );
+      // Same-value assignment is a no-op (no dispose churn).
+      kernel.mt32Backend = SciMt32Backend.ffi;
+      expect(kernel.mt32Backend, SciMt32Backend.ffi);
+    });
+
+    test('SciMt32Backend.fromName parsing', () {
+      expect(SciMt32Backend.fromName('ffi'), SciMt32Backend.ffi);
+      expect(SciMt32Backend.fromName('dart'), SciMt32Backend.dart);
+      expect(SciMt32Backend.fromName(null), SciMt32Backend.dart);
+      expect(SciMt32Backend.fromName('bogus'), SciMt32Backend.dart);
     });
 
     test('SCI1 track under mt32 => legacy with SCI1 reason', () async {

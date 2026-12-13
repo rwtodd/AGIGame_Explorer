@@ -102,6 +102,11 @@ class AgiAudioSettings {
   /// back to app-support and the game directory. Persisted additively.
   final String mt32RomDirectory;
 
+  /// MT-32 emulation backend name: 'dart' (pure-Dart port, default
+  /// since Phase 5) or 'ffi' (libmt32emu, soak/A/B fallback).
+  /// Parsed via SciMt32Backend.fromName; unknown values give dart.
+  final String mt32Backend;
+
   /// AGI FM adapter preset identifier (default 'neutralKeys').
   final String fmPresetId;
 
@@ -128,6 +133,7 @@ class AgiAudioSettings {
     this.masterVolume = 0.75,
     this.sciMusicDevice = SciMusicDevice.soundBlaster,
     this.mt32RomDirectory = '',
+    this.mt32Backend = 'dart',
     this.fmPresetId = 'neutralKeys',
     this.fmGain = 1.0,
     this.fmNoiseGain = 1.0,
@@ -144,6 +150,7 @@ class AgiAudioSettings {
     double? masterVolume,
     SciMusicDevice? sciMusicDevice,
     String? mt32RomDirectory,
+    String? mt32Backend,
     String? fmPresetId,
     double? fmGain,
     double? fmNoiseGain,
@@ -159,6 +166,7 @@ class AgiAudioSettings {
       masterVolume: masterVolume ?? this.masterVolume,
       sciMusicDevice: sciMusicDevice ?? this.sciMusicDevice,
       mt32RomDirectory: mt32RomDirectory ?? this.mt32RomDirectory,
+      mt32Backend: mt32Backend ?? this.mt32Backend,
       fmPresetId: fmPresetId ?? this.fmPresetId,
       fmGain: fmGain ?? this.fmGain,
       fmNoiseGain: fmNoiseGain ?? this.fmNoiseGain,
@@ -206,6 +214,7 @@ class AgiAudioSettings {
         'masterVolume': masterVolume,
         'sciMusicDevice': sciMusicDevice.name,
         'mt32RomDirectory': mt32RomDirectory,
+        'mt32Backend': mt32Backend,
         'fmPresetId': fmPresetId,
         'fmGain': fmGain,
         'fmNoiseGain': fmNoiseGain,
@@ -283,6 +292,9 @@ class AgiAudioSettings {
       mt32RomDirectory: json['mt32RomDirectory'] is String
           ? (json['mt32RomDirectory'] as String)
           : '',
+      // MT-32 backend (Phase 5 additive key): only 'ffi' selects the
+      // FFI session; missing/unknown values default to the Dart port.
+      mt32Backend: json['mt32Backend'] == 'ffi' ? 'ffi' : 'dart',
       fmPresetId: json['fmPresetId'] as String? ?? 'neutralKeys',
       fmGain: (json['fmGain'] as num?)?.toDouble() ?? 1.0,
       fmNoiseGain: (json['fmNoiseGain'] as num?)?.toDouble() ?? 1.0,

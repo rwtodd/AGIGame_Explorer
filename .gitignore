@@ -73,3 +73,6 @@ app.*.map.json
 
 # Linux specific
 **/linux/flutter/ephemeral/
+
+# Phase 5 A/B listening renders (derived from game data; local only)
+ab_listen/

@@ -33,6 +33,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
+import 'package:flutter_agigame/audio/midi/mt32_synth_session.dart';
 import 'package:flutter_agigame/audio/midi/sci_mt32_driver.dart';
 
 // ---------------------------------------------------------------------------
@@ -431,7 +432,7 @@ const int mt32emuRcQueueFull = -6;
 ///
 /// Single-isolate only: a Munt context is not thread-safe and pointers
 /// cannot cross isolates. Create, use, and dispose in one isolate.
-class Mt32EmuSynth implements SciMt32MessageSink {
+class Mt32EmuSynth implements Mt32SynthSession {
   final Mt32EmuBindings _bindings;
   Pointer<Void> _context = nullptr;
   Pointer<Int16> _renderBuffer = nullptr;
@@ -453,6 +454,7 @@ class Mt32EmuSynth implements SciMt32MessageSink {
   ///
   /// Never thrown; the message is dropped and rendering continues.
   /// Zero in normal operation (see the overflow policy above).
+  @override
   int get droppedMessageCount => _droppedMessageCount;
 
   Mt32EmuSynth._(this._bindings);
@@ -586,6 +588,7 @@ class Mt32EmuSynth implements SciMt32MessageSink {
 
   /// Actual output sample rate reported by the context (32000 with the
   /// native-rate settings above; asserted in tests, not assumed blindly).
+  @override
   int get nativeSampleRate {
     _checkUsable();
     return _bindings._getActualStereoOutputSamplerate(_context);
@@ -644,6 +647,7 @@ class Mt32EmuSynth implements SciMt32MessageSink {
 
   /// Renders [frames] interleaved stereo frames at the native rate into
   /// [out] (must hold at least `frames * 2` samples).
+  @override
   void renderInt16(Int16List out, int frames) {
     _checkUsable();
     if (out.length < frames * 2) {
@@ -676,6 +680,7 @@ class Mt32EmuSynth implements SciMt32MessageSink {
 
   /// Closes the synth and frees the context and native buffers.
   /// Idempotent: a second call is a no-op.
+  @override
   void dispose() {
     if (_disposed) return;
     _disposed = true;

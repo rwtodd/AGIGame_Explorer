@@ -799,6 +799,45 @@ class _AvSettingsDialogState extends ConsumerState<AvSettingsDialog>
           'ROMs are user-supplied and never bundled.',
           style: TextStyle(fontSize: 10, color: AgiTheme.egaMuted),
         ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            const Text(
+              'MT-32 ENGINE:',
+              style: TextStyle(fontSize: 11, color: AgiTheme.egaMuted),
+            ),
+            const SizedBox(width: 10),
+            for (final (value, label) in [
+              ('dart', 'Dart (default)'),
+              ('ffi', 'FFI (munt)'),
+            ]) ...[
+              OutlinedButton(
+                onPressed: audio.mt32Backend == value
+                    ? null
+                    : () => notifier.setMt32Backend(value),
+                style: OutlinedButton.styleFrom(
+                  side: BorderSide(
+                    color: audio.mt32Backend == value
+                        ? AgiTheme.egaCyan
+                        : const Color(0xFF27354A),
+                  ),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                ),
+                child: Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: audio.mt32Backend == value
+                        ? AgiTheme.egaCyan
+                        : AgiTheme.egaMuted,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+            ],
+          ],
+        ),
       ],
     );
   }
