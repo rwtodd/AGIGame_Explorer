@@ -14,7 +14,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:flutter_agigame/audio/opl/opl2_chip.dart';
+import 'package:opl2/opl2.dart';
 import 'package:flutter_agigame/audio/opl/sci_adlib_patch.dart';
 import 'package:flutter_agigame/audio/opl/sci_adlib_renderer.dart';
 import 'package:flutter_agigame/sci/engine/sci_midi_parser.dart';

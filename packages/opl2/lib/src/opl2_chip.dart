@@ -15,9 +15,9 @@
 import 'dart:math' as math;
 import 'dart:typed_data';
 
-import 'package:flutter_agigame/audio/opl/opl_debug_snapshot.dart';
+import 'opl_debug_snapshot.dart';
 
-export 'package:flutter_agigame/audio/opl/opl_debug_snapshot.dart';
+export 'opl_debug_snapshot.dart';
 
 /// Native OPL2 sample rate in Hz.
 const int kOpl2SampleRate = 49716;

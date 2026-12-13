@@ -53,7 +53,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter_agigame/audio/agi_pcm_source.dart';
-import 'package:flutter_agigame/audio/opl/opl2_chip.dart';
+import 'package:opl2/opl2.dart';
 import 'package:flutter_agigame/audio/opl/sci_adlib_patch.dart';
 import 'package:flutter_agigame/audio/pcm_resampler.dart';
 import 'package:flutter_agigame/audio/pcm_source.dart';

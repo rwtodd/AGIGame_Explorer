@@ -25,76 +25,16 @@
 import 'dart:math' as math;
 
 import 'package:flutter_agigame/audio/midi/sierra_midi_device.dart';
-import 'package:flutter_agigame/audio/opl/opl2_chip.dart';
 import 'package:flutter_agigame/audio/opl/sci_adlib_patch.dart';
 import 'package:flutter_agigame/sci/engine/sci_midi_track.dart';
+import 'package:opl2/opl2.dart';
 
-/// Sink for YM3812 register writes (address/value are 8-bit values).
-///
-/// The driver writes only through this interface. [reset] is invoked by
-/// [SciAdLibDriver.open] before the open sequence is written.
-abstract class OplRegisterSink {
-  /// Writes one register ([address], [value], each 0..255).
-  void writeRegister(int address, int value);
-
-  /// Resets the sink (chip registers/state, or a test recording).
-  void reset();
-}
-
-/// [OplRegisterSink] adapter forwarding to a real [Opl2Chip].
-final class Opl2ChipRegisterSink implements OplRegisterSink {
-  /// The wrapped chip.
-  final Opl2Chip chip;
-
-  Opl2ChipRegisterSink(this.chip);
-
-  @override
-  void writeRegister(int address, int value) => chip.writeRegister(address, value);
-
-  @override
-  void reset() => chip.reset();
-}
-
-/// Stereo sink: layered on [OplRegisterSink] with per-side register writes.
-///
-/// ScummVM-style dual-OPL2 enhancement: most writes go to both chips,
-/// while velocity (0x40) writes may differ per side via pan scaling.
-/// This is not OPL3 native panning and not strict single-YM3812 mono
-/// hardware behavior.
-abstract class StereoOplRegisterSink extends OplRegisterSink {
-  /// Writes [leftValue] to the left chip and [rightValue] to the right
-  /// chip at [address].
-  void writeRegisterStereo(int address, int leftValue, int rightValue);
-}
-
-/// [StereoOplRegisterSink] wrapping two [Opl2Chip] instances (dual OPL2).
-final class DualOpl2ChipRegisterSink implements StereoOplRegisterSink {
-  /// Left chip.
-  final Opl2Chip leftChip;
-
-  /// Right chip.
-  final Opl2Chip rightChip;
-
-  DualOpl2ChipRegisterSink(this.leftChip, this.rightChip);
-
-  @override
-  void writeRegister(int address, int value) {
-    leftChip.writeRegister(address, value);
-    rightChip.writeRegister(address, value);
-  }
-
-  @override
-  void writeRegisterStereo(int address, int leftValue, int rightValue) {
-    leftChip.writeRegister(address, leftValue);
-    rightChip.writeRegister(address, rightValue);
-  }
-
-  @override
-  void reset() {
-    leftChip.reset();
-    rightChip.reset();
-  }
-}
+export 'package:opl2/opl2.dart'
+    show
+        DualOpl2ChipRegisterSink,
+        Opl2ChipRegisterSink,
+        OplRegisterSink,
+        StereoOplRegisterSink;
 
 /// Session-only debug overrides for the SCI AdLib driver (Stage 7).
 ///
