@@ -12,6 +12,7 @@ import 'package:flutter_agigame/ui/screens/browsers/logic_browser_screen.dart';
 import 'package:flutter_agigame/ui/screens/browsers/objects_browser_screen.dart';
 import 'package:flutter_agigame/ui/screens/browsers/pic_browser_screen.dart';
 import 'package:flutter_agigame/ui/screens/browsers/sci_script_browser_screen.dart';
+import 'package:flutter_agigame/ui/screens/browsers/sci_patch_browser_screen.dart';
 import 'package:flutter_agigame/ui/screens/browsers/sci_sound_browser_screen.dart';
 import 'package:flutter_agigame/ui/screens/browsers/sci_text_browser_screen.dart';
 import 'package:flutter_agigame/ui/screens/browsers/sci_vocab_browser_screen.dart';
@@ -686,6 +687,13 @@ class _LauncherScreenState extends ConsumerState<LauncherScreen> {
                             (info.resourceCounts['PATCH Driver Fixes'] ?? 0).toString(),
                             Icons.healing,
                             AgiTheme.egaRed,
+                            onTap: () {
+                              Navigator.of(context).push(
+                                MaterialPageRoute(
+                                  builder: (_) => const SciPatchBrowserScreen(),
+                                ),
+                              );
+                            },
                           ),
                           _buildMetricTile(
                             'Container Format',
