@@ -20,8 +20,8 @@ import 'package:flutter_agigame/audio/opl/sci_adlib_driver.dart';
 import 'package:flutter_agigame/audio/opl/sci_adlib_patch.dart';
 import 'package:flutter_agigame/audio/opl/sci_adlib_pcm_source.dart';
 import 'package:flutter_agigame/audio/opl/sci_adlib_renderer.dart';
-import 'package:flutter_agigame/audio/pcm_buffer_source.dart';
 import 'package:flutter_agigame/audio/pcm_source.dart';
+import 'package:flutter_agigame/audio/progressive_pcm_source.dart';
 import 'package:flutter_agigame/audio/pcm_synthesizer.dart';
 import 'package:flutter_agigame/audio/sci_digital_sample_source.dart';
 import 'package:flutter_agigame/audio/sci_midi_file_builder.dart';
@@ -117,17 +117,16 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
   final ScrollController _scrollController = ScrollController();
   final FocusNode _focusNode = FocusNode();
 
-  // Single-entry pre-render cache for generic configs (AdLib /
-  // digital / MT-32): the live source is pulled fully into memory
-  // off the playback path (in yielded chunks), then played from a
-  // PcmBufferSource so scrubbing is O(1) instead of re-rendering
-  // the whole prefix on every seek.
-  ({String key, Int16List samples, int sampleRate, int channels})?
-      _bufferCache;
+  // Single-entry cache for generic configs (AdLib / digital /
+  // MT-32): a ProgressivePcmSource wrapping the live source. Play
+  // starts immediately from the progressive source (recording as
+  // it plays) while a render-ahead loop buffers the rest in the
+  // background, so scrubbing behind the buffered frontier is O(1)
+  // and scrubbing beyond it renders synchronously only up to the
+  // requested window.
+  ({String key, ProgressivePcmSource source})? _progressiveCache;
   final ValueNotifier<double?> _renderProgress = ValueNotifier(null);
   int _renderGeneration = 0;
-
-  bool get _isRendering => _renderProgress.value != null;
 
   String get _mutedSignature {
     if (!_muteApplicable) return '';
@@ -137,11 +136,24 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
   String get _bufferKey =>
       '$_selectedSoundNumber|${_selectedConfig.name}|$_mutedSignature';
 
-  /// Cancels any in-flight pre-render: the loop observes the
-  /// generation bump at its next chunk and disposes its temp source.
-  void _cancelRender() {
+  /// Stops the render-ahead loop (it observes the generation bump
+  /// at its next yield) without clearing the cache: Stop keeps the
+  /// recorded buffer so replay is instant.
+  void _cancelRenderAhead() {
     _renderGeneration++;
     _renderProgress.value = null;
+  }
+
+  /// Sound/config/mute changed: stop the render-ahead loop, dispose
+  /// the cached progressive source (it owns the live inner source;
+  /// for MT-32 that dispose only sends all-notes-off on the shared
+  /// driver and does NOT dispose the shared session), and clear
+  /// the cache. Callers stop the player first so its
+  /// source.reset() runs before the inner source is disposed.
+  void _invalidateCache() {
+    _cancelRenderAhead();
+    _progressiveCache?.source.dispose();
+    _progressiveCache = null;
   }
 
   // Per-screen cached globals (bank / MT-32 patch / ROMs), loaded once.
@@ -208,13 +220,15 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
 
   @override
   void dispose() {
-    _cancelRender();
+    _cancelRenderAhead();
     _renderProgress.dispose();
     _positionSubscription.cancel();
     _positionNotifier.dispose();
     _scrollController.dispose();
     _focusNode.dispose();
     _player.stop();
+    _progressiveCache?.source.dispose();
+    _progressiveCache = null;
     if (widget.soundPlayer == null) {
       _player.dispose();
     }
@@ -632,8 +646,8 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
   // ---- selection / transport ----
 
   void _selectSound(SciVolumeManager vol, int number) {
-    _cancelRender();
     _player.stop();
+    _invalidateCache();
     _pendingStartTick = 0;
     _positionNotifier.value = SoundPlaybackPosition.zero;
     setState(() {
@@ -645,8 +659,8 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
   }
 
   void _selectConfig(SciSoundConfig config) {
-    _cancelRender();
     _player.stop();
+    _invalidateCache();
     _pendingStartTick = 0;
     _positionNotifier.value = SoundPlaybackPosition.zero;
     setState(() {
@@ -655,8 +669,10 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
   }
 
   void _stopPlayback() {
-    _cancelRender();
     _player.stop();
+    // Stop halts the render-ahead loop but keeps the cache:
+    // replaying the recorded buffer is instant.
+    _cancelRenderAhead();
     _pendingStartTick = 0;
     _positionNotifier.value = SoundPlaybackPosition.zero;
     if (mounted) setState(() {});
@@ -664,8 +680,8 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
 
   void _toggleMute(int channel) {
     if (!_muteApplicable) return;
-    _cancelRender();
     _player.stop();
+    _invalidateCache();
     _pendingStartTick = 0;
     _positionNotifier.value = SoundPlaybackPosition.zero;
     setState(() {
@@ -678,10 +694,6 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
   }
 
   Future<void> _togglePlayPause() async {
-    // During a pre-render the Play button is disabled; keyboard space
-    // lands here too. Stop cancels the render; scrubbing only moves
-    // _pendingStartTick (handled in _seekScrub's stopped branch).
-    if (_isRendering) return;
     if (_player.isPlaying) {
       _player.pause();
       setState(() {});
@@ -711,14 +723,15 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
       if (mounted) setState(() {});
       return;
     }
-    await _playGenericBuffered(vol, parsed);
+    await _playGenericProgressive(vol, parsed);
   }
 
-  /// Generic-config playback (AdLib / digital / MT-32) always goes
-  /// through the pre-render buffer: the live source is pulled fully
-  /// into memory first so later scrubbing never re-renders a prefix
-  /// on the UI thread. A cache hit plays the buffer immediately.
-  Future<void> _playGenericBuffered(
+  /// Generic-config playback (AdLib / digital / MT-32) goes through
+  /// a [ProgressivePcmSource]: playback starts immediately while a
+  /// render-ahead loop records the rest in the background, so later
+  /// scrubbing behind the buffered frontier never re-renders a
+  /// prefix. A cache hit replays the cached progressive source.
+  Future<void> _playGenericProgressive(
     SciVolumeManager vol,
     SciParsedSound parsed,
   ) async {
@@ -749,16 +762,27 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
     }
 
     final key = _bufferKey;
-    final cache = _bufferCache;
+    final cache = _progressiveCache;
     if (cache != null && cache.key == key) {
       try {
-        await _playBuffer(cache.samples, cache.sampleRate, cache.channels,
-            totalTicks);
+        // playPcmSource seeks the source to the start frame; for the
+        // progressive source that is an O(1) playhead set.
+        await _player.playPcmSource(
+          cache.source,
+          totalTicks: totalTicks,
+          startTick: _pendingStartTick,
+        );
       } catch (e) {
         _showError('Play failed: $e');
       }
       _pendingStartTick = 0;
       if (mounted) setState(() {});
+      // Resume buffering if a previous Stop halted the loop before
+      // the track was fully recorded.
+      if (!cache.source.isFullyBuffered) {
+        final generation = ++_renderGeneration;
+        unawaited(_renderAheadLoop(cache.source, generation));
+      }
       return;
     }
 
@@ -799,65 +823,56 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
       case SciSoundConfig.legacyFm:
         return; // unreachable: legacy returned earlier
     }
-    await _renderThenPlay(source, key, totalTicks);
-  }
-
-  Future<void> _playBuffer(
-    Int16List samples,
-    int sampleRate,
-    int channels,
-    int totalTicks,
-  ) => _player.playPcmSource(
-        PcmBufferSource(samples, sampleRate: sampleRate, channels: channels),
+    final ProgressivePcmSource progressive;
+    try {
+      progressive = ProgressivePcmSource(source);
+    } catch (e) {
+      source.dispose();
+      _showError('Play failed: $e');
+      if (mounted) setState(() {});
+      return;
+    }
+    _progressiveCache = (key: key, source: progressive);
+    final generation = ++_renderGeneration;
+    try {
+      await _player.playPcmSource(
+        progressive,
         totalTicks: totalTicks,
         startTick: _pendingStartTick,
       );
-
-  /// Pulls [source] fully into [_bufferCache], yielding to the UI
-  /// thread at least every 4 chunks of 8192 frames, then starts
-  /// buffer playback from [_pendingStartTick]. A generation bump
-  /// (sound/config/mute change, Stop, dispose) cancels the render;
-  /// the temp source is disposed on cancel, error, and completion.
-  Future<void> _renderThenPlay(
-    PcmSource source,
-    String key,
-    int totalTicks,
-  ) async {
-    const chunkFrames = 8192;
-    final generation = ++_renderGeneration;
-    final totalFrames = source.totalFrames ?? 0;
-    final channels = source.channels;
-    final samples = Int16List(totalFrames * channels);
-    final scratch = Int16List(chunkFrames * channels);
-    var rendered = 0;
-    var chunksSinceYield = 0;
-    _renderProgress.value = 0.0;
+    } catch (e) {
+      _showError('Play failed: $e');
+      _pendingStartTick = 0;
+      if (mounted) setState(() {});
+      return;
+    }
+    _pendingStartTick = 0;
     if (mounted) setState(() {});
+    unawaited(_renderAheadLoop(progressive, generation));
+  }
+
+  /// Records the rest of [progressive] ahead of the playhead in
+  /// yielded 32768-frame budgets until fully buffered, reporting
+  /// the buffered fraction in [_renderProgress]. A generation bump
+  /// (sound/config/mute change, Stop, dispose) or unmount ends the
+  /// loop at its next check; the cached source itself is left in
+  /// place (Stop keeps it for instant replay).
+  Future<void> _renderAheadLoop(
+    ProgressivePcmSource progressive,
+    int generation,
+  ) async {
+    final totalFrames = progressive.totalFrames;
     try {
-      while (rendered < totalFrames) {
-        if (generation != _renderGeneration) {
-          source.dispose();
-          return;
-        }
-        final want = min(chunkFrames, totalFrames - rendered);
-        final n = source.renderInto(scratch, want);
-        if (n <= 0) break;
-        samples.setRange(
-          rendered * channels,
-          (rendered + n) * channels,
-          scratch,
-        );
-        rendered += n;
-        chunksSinceYield++;
-        if (chunksSinceYield >= 4) {
-          chunksSinceYield = 0;
-          _renderProgress.value =
-              totalFrames == 0 ? 1.0 : rendered / totalFrames;
-          await Future<void>.delayed(Duration.zero);
-        }
+      while (generation == _renderGeneration && !progressive.isFullyBuffered) {
+        progressive.renderAhead(32768);
+        _renderProgress.value = totalFrames == 0
+            ? 1.0
+            : progressive.bufferedFrames / totalFrames;
+        if (progressive.isFullyBuffered) break;
+        await Future<void>.delayed(Duration.zero);
+        if (!mounted || generation != _renderGeneration) return;
       }
     } catch (e) {
-      source.dispose();
       if (generation == _renderGeneration) {
         _renderProgress.value = null;
         _showError('Play failed: $e');
@@ -865,30 +880,15 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
       }
       return;
     }
-    // For MT-32 this dispose sends all-notes-off on the driver:
-    // harmless here because nothing is playing yet.
-    source.dispose();
-    if (generation != _renderGeneration) return;
-    _bufferCache = (
-      key: key,
-      samples: samples,
-      sampleRate: source.sampleRate,
-      channels: channels,
-    );
-    _renderProgress.value = null;
-    try {
-      await _playBuffer(samples, source.sampleRate, channels, totalTicks);
-    } catch (e) {
-      _showError('Play failed: $e');
+    if (generation == _renderGeneration) {
+      _renderProgress.value = null;
     }
-    _pendingStartTick = 0;
-    if (mounted) setState(() {});
   }
 
   // ---- exports ----
 
   /// Exports deliberately stay on the offline renderers below rather
-  /// than the single-entry playback buffer cache: the cache is keyed
+  /// than the single-entry progressive playback cache: the cache is keyed
   /// to the current sound/config/mute selection for scrubbing, while
   /// an export must render exactly the muted-filtered track it names
   /// regardless of cache state.
@@ -1343,7 +1343,10 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
         ValueListenableBuilder<double?>(
           valueListenable: _renderProgress,
           builder: (context, progress, _) {
-            final rendering = progress != null;
+            // Buffered fraction of the progressive source: shown
+            // while buffering continues in the background, but Play
+            // is never disabled by it (playback already started).
+            final buffering = progress != null && progress < 1;
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -1351,27 +1354,20 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
                   children: [
                     Expanded(
                       child: ElevatedButton.icon(
-                        onPressed: track != null && available && !rendering
+                        onPressed: track != null && available
                             ? _togglePlayPause
                             : null,
                         icon: Icon(
-                          rendering
-                              ? Icons.hourglass_empty
-                              : (_player.isPlaying
-                                  ? Icons.pause
-                                  : Icons.play_arrow),
+                          _player.isPlaying ? Icons.pause : Icons.play_arrow,
                         ),
-                        label: Text(
-                          rendering
-                              ? 'Rendering… ${(progress * 100).round()}%'
-                              : (_player.isPlaying ? 'Pause' : 'Play'),
-                        ),
+                        label: Text(_player.isPlaying ? 'Pause' : 'Play'),
                       ),
                     ),
                     const SizedBox(width: 8),
                     Expanded(
                       child: OutlinedButton.icon(
-                        // Stop also cancels an in-flight pre-render.
+                        // Stop also halts background buffering (the
+                        // recorded buffer is kept for instant replay).
                         onPressed: _stopPlayback,
                         icon: const Icon(Icons.stop),
                         label: const Text('Stop'),
@@ -1381,10 +1377,13 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
                     IconButton(
                       icon: Icon(
                         _isLooping ? Icons.repeat_one : Icons.repeat,
-                        color: _isLooping ? AgiTheme.egaAmber : AgiTheme.egaMuted,
+                        color: _isLooping
+                            ? AgiTheme.egaAmber
+                            : AgiTheme.egaMuted,
                       ),
-                      tooltip:
-                          _isLooping ? 'Looping Enabled' : 'Looping Disabled',
+                      tooltip: _isLooping
+                          ? 'Looping Enabled'
+                          : 'Looping Disabled',
                       onPressed: () => setState(() {
                         _isLooping = !_isLooping;
                         _player.setLooping(_isLooping);
@@ -1392,9 +1391,17 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
                     ),
                   ],
                 ),
-                if (rendering) ...[
+                if (buffering) ...[
                   const SizedBox(height: 8),
                   LinearProgressIndicator(value: progress),
+                  const SizedBox(height: 4),
+                  Text(
+                    'Buffered ${(progress * 100).round()}%',
+                    style: const TextStyle(
+                      color: AgiTheme.egaMuted,
+                      fontSize: 11,
+                    ),
+                  ),
                 ],
               ],
             );
@@ -1667,8 +1674,8 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
               label: const Text('All', style: TextStyle(fontSize: 11)),
               onPressed: canMute
                   ? () {
-                      _cancelRender();
                       _player.stop();
+                      _invalidateCache();
                       _pendingStartTick = 0;
                       _positionNotifier.value = SoundPlaybackPosition.zero;
                       setState(() => _mutedChannels.clear());

@@ -73,7 +73,6 @@ typedef _AudioQueueStartDart = int Function(Pointer<Void> inAQ, Pointer<Void> in
 typedef _AudioQueueStopDart = int Function(Pointer<Void> inAQ, bool inImmediate);
 typedef _AudioQueuePauseDart = int Function(Pointer<Void> inAQ);
 typedef _AudioQueueResetDart = int Function(Pointer<Void> inAQ);
-typedef _AudioQueueFlushDart = int Function(Pointer<Void> inAQ);
 typedef _AudioQueueDisposeDart = int Function(Pointer<Void> inAQ, bool inImmediate);
 typedef _AudioQueueSetParameterDart = int Function(
     Pointer<Void> inAQ, int inParamID, double inValue);
@@ -168,7 +167,6 @@ class MacAudioQueueSink implements AudioOutputSink {
   late final _AudioQueueStopDart _stopAQ;
   late final _AudioQueuePauseDart _pauseAQ;
   late final _AudioQueueResetDart _resetAQ;
-  late final _AudioQueueFlushDart _flushAQ;
   late final _AudioQueueDisposeDart _disposeAQ;
   late final _AudioQueueSetParameterDart _setParameter;
 
@@ -190,8 +188,9 @@ class MacAudioQueueSink implements AudioOutputSink {
   // AudioQueuePause leaves enqueued buffers untouched in the queue, so a
   // plain resume must NOT re-prime (re-filling a still-queued buffer
   // overwrites samples the OS is about to play, and epoch-bumping drops
-  // their completion callbacks). AudioQueueFlush dequeues all buffers,
-  // so after flush()/stop() the queue is empty and play() must prime.
+  // their completion callbacks). flush()/stop() discard queued buffers
+  // via AudioQueueStop(immediate) + AudioQueueReset, so after them the
+  // queue is empty and play() must prime.
   bool _buffersPrimed = false;
 
   AudioPlaybackStatus _status = AudioPlaybackStatus.uninitialized;
@@ -257,10 +256,6 @@ class MacAudioQueueSink implements AudioOutputSink {
     _resetAQ = lib
         .lookup<NativeFunction<Int32 Function(Pointer<Void>)>>('AudioQueueReset')
         .asFunction<_AudioQueueResetDart>();
-
-    _flushAQ = lib
-        .lookup<NativeFunction<Int32 Function(Pointer<Void>)>>('AudioQueueFlush')
-        .asFunction<_AudioQueueFlushDart>();
 
     _disposeAQ = lib
         .lookup<NativeFunction<Int32 Function(Pointer<Void>, Bool)>>('AudioQueueDispose')
@@ -446,12 +441,16 @@ class MacAudioQueueSink implements AudioOutputSink {
   @override
   void flush() {
     if (_audioQueue == null) return;
+    // Mirror stop()'s discard sequence (without touching [_status]):
+    // AudioQueueFlush would only flush decoder state and leave queued
+    // buffers to play out (~0.3s of stale audio after a seek), so stop
+    // immediately and reset actually dequeue them. Epoch bump FIRST so
+    // completion callbacks from discarded buffers are dropped.
     _currentEpoch++;
     _ringBuffer.clear();
-    // AudioQueueFlush dequeues all buffers: the next play() must re-prime
-    // even if [_status] still says paused/playing.
     _buffersPrimed = false;
-    _flushAQ(_audioQueue!);
+    _stopAQ(_audioQueue!, true);
+    _resetAQ(_audioQueue!);
   }
 
   @override

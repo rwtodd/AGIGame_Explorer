@@ -382,7 +382,8 @@ void main() {
   });
 
   testWidgets(
-    'generic AdLib Play pre-renders, then plays the buffer',
+    'generic AdLib Play starts progressive playback instantly, '
+    'buffers in background, scrubbing works',
     (tester) async {
       // Fixture extension: a loose patch.003 makes the default AdLib
       // stereo config available without a real game bank.
@@ -407,30 +408,66 @@ void main() {
 
       await tester.ensureVisible(playFinder);
       await tester.tap(playFinder);
-      // Bounded pumps: the pre-render yields every 4 chunks, then
-      // buffer playback starts on its own. (pumpAndSettle would spin
-      // on the streaming player's periodic timer once playing.)
-      for (var i = 0; i < 60 && !player.isPlaying; i++) {
-        await tester.pump(const Duration(milliseconds: 50));
+      // Playback starts promptly on the progressive source without
+      // waiting for the whole track to buffer. (pumpAndSettle would
+      // spin on the streaming player's periodic timer once playing.)
+      for (var i = 0; i < 10 && !player.isPlaying; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
       }
       expect(tester.takeException(), isNull);
       expect(player.isPlaying, isTrue);
-      expect(find.textContaining('Rendering…'), findsNothing);
+
+      // The background render-ahead loop uses zero-duration delays;
+      // pumping lets it finish this short (70-tick) sound, after
+      // which the buffered indicator disappears.
+      for (var i = 0; i < 60; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+        if (find.textContaining('Buffered').evaluate().isEmpty) break;
+      }
+      expect(tester.takeException(), isNull);
+      expect(find.textContaining('Buffered'), findsNothing);
       expect(find.byType(LinearProgressIndicator), findsNothing);
 
+      // Scrubbing the ruler while playing moves the tick readout.
+      final tickBefore = RegExp(r'Tick: (\d+) / 70')
+          .firstMatch(
+            tester.widget<Text>(find.textContaining('Tick:')).data!,
+          )
+          ?.group(1);
+      final ruler = find.byKey(const ValueKey('sciTimeRuler'));
+      await tester.ensureVisible(ruler);
+      final box = tester.getSize(ruler);
+      final origin = tester.getTopLeft(ruler);
+      await tester.tapAt(origin + Offset(box.width * 0.75, box.height / 2));
+      for (var i = 0; i < 60; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+        final readout =
+            tester.widget<Text>(find.textContaining('Tick:')).data!;
+        if (RegExp(r'Tick: (\d+) / 70').firstMatch(readout)?.group(1) !=
+            tickBefore) {
+          break;
+        }
+      }
+      final readout =
+          tester.widget<Text>(find.textContaining('Tick:')).data!;
+      final scrubbed = int.parse(
+        RegExp(r'Tick: (\d+) / 70').firstMatch(readout)!.group(1)!,
+      );
+      expect(scrubbed, greaterThan(0));
+
       // Stop (through the button, so the transport rebuilds), then
-      // Play again: the single-entry cache hits and playback
-      // restarts from the buffer.
+      // Play again: the single-entry progressive cache hits and
+      // playback restarts immediately.
       await tester.tap(find.widgetWithText(OutlinedButton, 'Stop'));
       await tester.pump();
       expect(player.isPlaying, isFalse);
       await tester.ensureVisible(find.widgetWithText(ElevatedButton, 'Play'));
       await tester.tap(find.widgetWithText(ElevatedButton, 'Play'));
-      for (var i = 0; i < 60 && !player.isPlaying; i++) {
-        await tester.pump(const Duration(milliseconds: 50));
+      for (var i = 0; i < 10 && !player.isPlaying; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
       }
       expect(player.isPlaying, isTrue);
-      expect(find.textContaining('Rendering…'), findsNothing);
+      expect(find.textContaining('Buffered'), findsNothing);
 
       player.stop();
       await tester.pump();
