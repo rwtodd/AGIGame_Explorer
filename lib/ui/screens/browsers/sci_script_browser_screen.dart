@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -10,6 +11,7 @@ import 'package:flutter_agigame/sci/engine/sci_types.dart';
 import 'package:flutter_agigame/sci/loader/resource_type.dart';
 import 'package:flutter_agigame/sci/loader/volume.dart';
 import 'package:flutter_agigame/sci/parser/sci_vocab.dart';
+import 'package:flutter_agigame/sci/script/sci_code_index.dart';
 import 'package:flutter_agigame/sci/script/sci_decompiler.dart';
 import 'package:flutter_agigame/sci/script/sci_disassembler.dart';
 import 'package:flutter_agigame/sci/script/sci_script.dart';
@@ -86,8 +88,7 @@ class _OutlineSymbol {
   });
 }
 
-class _SciScriptBrowserScreenState
-    extends ConsumerState<SciScriptBrowserScreen>
+class _SciScriptBrowserScreenState extends ConsumerState<SciScriptBrowserScreen>
     with SingleTickerProviderStateMixin {
   int _selectedScriptNumber = 0;
   late TabController _tabController;
@@ -124,18 +125,38 @@ class _SciScriptBrowserScreenState
   SciVolumeManager? get _activeVolumeManager =>
       widget.volumeManager ?? ref.read(launcherProvider).sciVolumeManager;
 
+  // --- Whole-game code index (Hierarchy / References tabs) ---
+  SciCodeIndex? _codeIndex;
+  SciVolumeManager? _codeIndexVolume;
+  bool _codeIndexLoading = false;
+  String? _codeIndexError;
+  int _codeIndexDone = 0;
+  int _codeIndexTotal = 0;
+  final TextEditingController _hierarchySearchController =
+      TextEditingController();
+  final TextEditingController _referencesSearchController =
+      TextEditingController();
+  String _hierarchyQuery = '';
+  String _referencesQuery = '';
+  String? _selectedSelectorName;
+
   List<int> _presentScriptNumbers() {
     final vm = _activeVolumeManager;
     if (vm == null) return const [];
-    return vm.resourceMap.numbersForType(SciResourceType.script).toList()..sort();
+    return vm.resourceMap.numbersForType(SciResourceType.script).toList()
+      ..sort();
   }
 
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 5, vsync: this);
+    _tabController = TabController(length: 7, vsync: this);
     _tabController.addListener(() {
-      if (mounted) setState(() {});
+      if (!mounted) return;
+      // Tabs 5/6 (Hierarchy/References) are appended after the original
+      // five so persisted _ScriptHistoryEntry.tabIndex values keep meaning.
+      if (_tabController.index >= 5) _ensureCodeIndex();
+      setState(() {});
     });
 
     final present = _presentScriptNumbers();
@@ -161,6 +182,8 @@ class _SciScriptBrowserScreenState
     _disassemblyScrollController.dispose();
     _decompiledScrollController.dispose();
     _objectsScrollController.dispose();
+    _hierarchySearchController.dispose();
+    _referencesSearchController.dispose();
     _stringsScrollController.dispose();
     _exportsScrollController.dispose();
     super.dispose();
@@ -344,7 +367,8 @@ class _SciScriptBrowserScreenState
       ..sort((a, b) => a.pos.offset.compareTo(b.pos.offset));
 
     for (final obj in sortedObjects) {
-      final name = obj.nameString ?? 'obj_0x${obj.pos.offset.toRadixString(16)}';
+      final name =
+          obj.nameString ?? 'obj_0x${obj.pos.offset.toRadixString(16)}';
       list.add(
         _OutlineSymbol(
           label: '${obj.isClass ? "class" : "instance"} $name',
@@ -401,6 +425,61 @@ class _SciScriptBrowserScreenState
     }
   }
 
+  /// Starts (once per volume) the lazy whole-game code index build.
+  void _ensureCodeIndex() {
+    final vm = _activeVolumeManager;
+    if (vm == null) return;
+    if (_codeIndexLoading && identical(_codeIndexVolume, vm)) return;
+    if (_codeIndex != null && identical(_codeIndexVolume, vm)) return;
+
+    setState(() {
+      _codeIndexLoading = true;
+      _codeIndexError = null;
+      _codeIndex = null;
+      _codeIndexVolume = vm;
+      _selectedSelectorName = null;
+      _codeIndexDone = 0;
+      _codeIndexTotal = vm.resourceMap
+          .entriesForType(SciResourceType.script)
+          .length;
+    });
+
+    buildSciCodeIndex(
+          vm,
+          onProgress: (done, total) {
+            if (!mounted || !identical(_activeVolumeManager, vm)) return;
+            setState(() {
+              _codeIndexDone = done;
+              _codeIndexTotal = total;
+            });
+          },
+        )
+        .then((index) {
+          if (!mounted || !identical(_activeVolumeManager, vm)) return;
+          setState(() {
+            _codeIndex = index;
+            _codeIndexLoading = false;
+          });
+        })
+        .catchError((Object e) {
+          if (!mounted || !identical(_activeVolumeManager, vm)) return;
+          setState(() {
+            _codeIndexError = '$e';
+            _codeIndexLoading = false;
+          });
+        });
+  }
+
+  /// Switches to [scriptNumber] (if needed) and jumps to [offset] in the
+  /// Disassembly tab. [_loadScript] is synchronous, so [_jumpToAddress]
+  /// can run immediately after [_jumpToScript].
+  void _navigateToCode(int scriptNumber, int offset) {
+    if (scriptNumber != _selectedScriptNumber) {
+      _jumpToScript(scriptNumber);
+    }
+    _jumpToAddress(offset);
+  }
+
   void _scrollToDisassemblyLine(int lineIndex) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
@@ -408,7 +487,10 @@ class _SciScriptBrowserScreenState
         const lineHeight = 24.0;
         final targetOffset = math.max(0.0, lineIndex * lineHeight - 100);
         _disassemblyScrollController.animateTo(
-          math.min(targetOffset, _disassemblyScrollController.position.maxScrollExtent),
+          math.min(
+            targetOffset,
+            _disassemblyScrollController.position.maxScrollExtent,
+          ),
           duration: const Duration(milliseconds: 300),
           curve: Curves.easeOutCubic,
         );
@@ -419,7 +501,9 @@ class _SciScriptBrowserScreenState
   void _showAddressNotFoundMessage(int address) {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('Address 0x${address.toRadixString(16)} not found in script.'),
+        content: Text(
+          'Address 0x${address.toRadixString(16)} not found in script.',
+        ),
         duration: const Duration(seconds: 3),
       ),
     );
@@ -447,7 +531,10 @@ class _SciScriptBrowserScreenState
             TextField(
               controller: textController,
               autofocus: true,
-              style: const TextStyle(color: AgiTheme.egaWhite, fontFamily: 'Courier'),
+              style: const TextStyle(
+                color: AgiTheme.egaWhite,
+                fontFamily: 'Courier',
+              ),
               decoration: const InputDecoration(
                 hintText: '0000',
                 prefixText: '0x ',
@@ -463,7 +550,10 @@ class _SciScriptBrowserScreenState
         actions: [
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('Cancel', style: TextStyle(color: AgiTheme.egaMuted)),
+            child: const Text(
+              'Cancel',
+              style: TextStyle(color: AgiTheme.egaMuted),
+            ),
           ),
           ElevatedButton(
             style: ElevatedButton.styleFrom(backgroundColor: AgiTheme.egaCyan),
@@ -473,7 +563,10 @@ class _SciScriptBrowserScreenState
             },
             child: const Text(
               'Go',
-              style: TextStyle(color: Color(0xFF002233), fontWeight: FontWeight.bold),
+              style: TextStyle(
+                color: Color(0xFF002233),
+                fontWeight: FontWeight.bold,
+              ),
             ),
           ),
         ],
@@ -510,7 +603,8 @@ class _SciScriptBrowserScreenState
     final presentScripts = _presentScriptNumbers();
     final currentIndex = presentScripts.indexOf(_selectedScriptNumber);
     final hasPrev = currentIndex > 0;
-    final hasNext = currentIndex != -1 && currentIndex < presentScripts.length - 1;
+    final hasNext =
+        currentIndex != -1 && currentIndex < presentScripts.length - 1;
 
     return Scaffold(
       backgroundColor: AgiTheme.egaDarkSurface,
@@ -522,7 +616,9 @@ class _SciScriptBrowserScreenState
             _historyStack.isNotEmpty ? Icons.arrow_back : Icons.close,
             color: AgiTheme.egaCyan,
           ),
-          tooltip: _historyStack.isNotEmpty ? 'Back to previous location' : 'Close',
+          tooltip: _historyStack.isNotEmpty
+              ? 'Back to previous location'
+              : 'Close',
           onPressed: _handleBack,
         ),
         title: Row(
@@ -619,10 +715,7 @@ class _SciScriptBrowserScreenState
                     items: _symbols.map((sym) {
                       return DropdownMenuItem<_OutlineSymbol>(
                         value: sym,
-                        child: Text(
-                          sym.label,
-                          overflow: TextOverflow.ellipsis,
-                        ),
+                        child: Text(sym.label, overflow: TextOverflow.ellipsis),
                       );
                     }).toList(),
                     onChanged: (sym) {
@@ -636,7 +729,11 @@ class _SciScriptBrowserScreenState
         actions: [
           // Go to Address Button
           IconButton(
-            icon: const Icon(Icons.navigation, color: AgiTheme.egaAmber, size: 20),
+            icon: const Icon(
+              Icons.navigation,
+              color: AgiTheme.egaAmber,
+              size: 20,
+            ),
             tooltip: 'Go to Address (0x...)',
             onPressed: _showGoToAddressDialog,
           ),
@@ -659,6 +756,8 @@ class _SciScriptBrowserScreenState
             Tab(text: 'Objects (${_currentScript?.objects.length ?? 0})'),
             Tab(text: 'Strings (${_currentScript?.strings.length ?? 0})'),
             Tab(text: 'Exports & Locals'),
+            const Tab(text: 'Hierarchy'),
+            const Tab(text: 'References'),
           ],
         ),
       ),
@@ -708,6 +807,8 @@ class _SciScriptBrowserScreenState
               _buildObjectsTab(),
               _buildStringsTab(),
               _buildExportsLocalsTab(),
+              _buildHierarchyTab(),
+              _buildReferencesTab(),
             ],
           ),
         ),
@@ -765,7 +866,9 @@ class _SciScriptBrowserScreenState
     if (_tabController.index == 0) {
       return _decompiledLines.where((l) => l.toLowerCase().contains(q)).length;
     } else if (_tabController.index == 1) {
-      return _disassemblyLines.where((l) => l.rawText.toLowerCase().contains(q)).length;
+      return _disassemblyLines
+          .where((l) => l.rawText.toLowerCase().contains(q))
+          .length;
     }
     return 0;
   }
@@ -863,7 +966,9 @@ class _SciScriptBrowserScreenState
                     SciScriptHighlighter.highlightLine(
                       '${"  " * line.indent}${line.mnemonic.padRight(8)} ${line.operands.join(", ")}'
                       '${line.comment != null ? "   ; ${line.comment}" : ""}',
-                      searchQuery: _searchQuery.isNotEmpty ? _searchQuery : null,
+                      searchQuery: _searchQuery.isNotEmpty
+                          ? _searchQuery
+                          : null,
                     ),
                     style: const TextStyle(fontFamily: 'Courier', fontSize: 13),
                   ),
@@ -876,7 +981,10 @@ class _SciScriptBrowserScreenState
                     child: InkWell(
                       onTap: () => _jumpToAddress(line.targetAddress!),
                       child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
                         decoration: BoxDecoration(
                           color: const Color(0xFF1E2D4A),
                           borderRadius: BorderRadius.circular(4),
@@ -901,7 +1009,10 @@ class _SciScriptBrowserScreenState
                     child: InkWell(
                       onTap: () => _jumpToScript(line.targetScriptNumber!),
                       child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
                         decoration: BoxDecoration(
                           color: const Color(0xFF2E1E3A),
                           borderRadius: BorderRadius.circular(4),
@@ -934,7 +1045,10 @@ class _SciScriptBrowserScreenState
                         );
                       },
                       child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
                         decoration: BoxDecoration(
                           color: const Color(0xFF2E1E3A),
                           borderRadius: BorderRadius.circular(4),
@@ -966,7 +1080,10 @@ class _SciScriptBrowserScreenState
                         );
                       },
                       child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
                         decoration: BoxDecoration(
                           color: const Color(0xFF1E3A2E),
                           borderRadius: BorderRadius.circular(4),
@@ -998,7 +1115,10 @@ class _SciScriptBrowserScreenState
                         );
                       },
                       child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
                         decoration: BoxDecoration(
                           color: const Color(0xFF3A2E1E),
                           borderRadius: BorderRadius.circular(4),
@@ -1043,7 +1163,8 @@ class _SciScriptBrowserScreenState
       itemCount: sortedObjects.length,
       itemBuilder: (ctx, index) {
         final obj = sortedObjects[index];
-        final name = obj.nameString ?? 'obj_0x${obj.pos.offset.toRadixString(16)}';
+        final name =
+            obj.nameString ?? 'obj_0x${obj.pos.offset.toRadixString(16)}';
         final superName = _contextClassNameFromReg(obj.superClass);
 
         return Card(
@@ -1062,9 +1183,14 @@ class _SciScriptBrowserScreenState
                 Row(
                   children: [
                     Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 4,
+                      ),
                       decoration: BoxDecoration(
-                        color: obj.isClass ? AgiTheme.egaMagenta : AgiTheme.egaCyan,
+                        color: obj.isClass
+                            ? AgiTheme.egaMagenta
+                            : AgiTheme.egaCyan,
                         borderRadius: BorderRadius.circular(4),
                       ),
                       child: Text(
@@ -1112,12 +1238,18 @@ class _SciScriptBrowserScreenState
                   children: [
                     Text(
                       'Properties: ${obj.variables.length}',
-                      style: const TextStyle(color: AgiTheme.egaMuted, fontSize: 12),
+                      style: const TextStyle(
+                        color: AgiTheme.egaMuted,
+                        fontSize: 12,
+                      ),
                     ),
                     const SizedBox(width: 16),
                     Text(
                       'Methods: ${obj.methods.length}',
-                      style: const TextStyle(color: AgiTheme.egaMuted, fontSize: 12),
+                      style: const TextStyle(
+                        color: AgiTheme.egaMuted,
+                        fontSize: 12,
+                      ),
                     ),
                   ],
                 ),
@@ -1138,7 +1270,8 @@ class _SciScriptBrowserScreenState
                     spacing: 8,
                     runSpacing: 8,
                     children: obj.methods.entries.map((m) {
-                      final selName = _selectors?.getSelectorName(m.key) ?? 'sel_${m.key}';
+                      final selName =
+                          _selectors?.getSelectorName(m.key) ?? 'sel_${m.key}';
                       return ActionChip(
                         backgroundColor: const Color(0xFF16253D),
                         side: const BorderSide(color: AgiTheme.egaBorder),
@@ -1160,6 +1293,417 @@ class _SciScriptBrowserScreenState
           ),
         );
       },
+    );
+  }
+
+  // --- TAB 5: Whole-game class hierarchy (from SciCodeIndex) ---
+  Widget _indexStatusOrNull() {
+    if (_codeIndexLoading) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const CircularProgressIndicator(color: AgiTheme.egaCyan),
+            const SizedBox(height: 12),
+            Text(
+              'Indexing scripts\u2026 $_codeIndexDone/$_codeIndexTotal',
+              style: const TextStyle(color: AgiTheme.egaMuted, fontSize: 13),
+            ),
+          ],
+        ),
+      );
+    }
+    if (_codeIndexError != null) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.error_outline, color: AgiTheme.egaRed, size: 40),
+              const SizedBox(height: 12),
+              Text(
+                'Failed to build code index: $_codeIndexError',
+                style: const TextStyle(color: AgiTheme.egaRed, fontSize: 13),
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 12),
+              TextButton(
+                onPressed: () {
+                  _codeIndexVolume = null;
+                  _ensureCodeIndex();
+                },
+                child: const Text(
+                  'Retry',
+                  style: TextStyle(color: AgiTheme.egaCyan),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    return const SizedBox.shrink();
+  }
+
+  Widget _buildIndexSearchField({
+    required TextEditingController controller,
+    required String hint,
+    required ValueChanged<String> onChanged,
+  }) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      color: const Color(0xFF131B2A),
+      child: Row(
+        children: [
+          const Icon(Icons.search, color: AgiTheme.egaMuted, size: 18),
+          const SizedBox(width: 8),
+          Expanded(
+            child: TextField(
+              controller: controller,
+              style: const TextStyle(color: AgiTheme.egaWhite, fontSize: 13),
+              decoration: InputDecoration(
+                hintText: hint,
+                hintStyle: const TextStyle(
+                  color: AgiTheme.egaMuted,
+                  fontSize: 13,
+                ),
+                border: InputBorder.none,
+                isDense: true,
+              ),
+              onChanged: onChanged,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  int _classDepth(SciIndexedClass cls, Map<String, SciIndexedClass> byName) {
+    var depth = 0;
+    final seen = <String>{cls.name};
+    var current = cls;
+    while (true) {
+      final superName = current.superClassName;
+      if (superName == null || !seen.add(superName)) break;
+      final parent = byName[superName];
+      if (parent == null) break;
+      depth++;
+      current = parent;
+    }
+    return depth;
+  }
+
+  Widget _buildHierarchyTab() {
+    final index = _codeIndex;
+    if (index == null) {
+      // TabController listener normally starts this; schedule a retry
+      // in case this page builds first.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _codeIndex == null && !_codeIndexLoading) {
+          _ensureCodeIndex();
+        }
+      });
+      return _indexStatusOrNull();
+    }
+
+    final byName = <String, SciIndexedClass>{
+      for (final c in index.classes) c.name: c,
+    };
+    final q = _hierarchyQuery.trim().toLowerCase();
+    final filtered = index.classes.where((c) {
+      if (q.isEmpty) return true;
+      if (c.name.toLowerCase().contains(q)) return true;
+      return c.methods.any((m) => m.selectorName.toLowerCase().contains(q));
+    }).toList();
+    final depths = {for (final c in filtered) c.name: _classDepth(c, byName)};
+    filtered.sort((a, b) {
+      final byDepth = (depths[a.name] ?? 0).compareTo(depths[b.name] ?? 0);
+      if (byDepth != 0) return byDepth;
+      final byNameCmp = a.name.compareTo(b.name);
+      return byNameCmp != 0 ? byNameCmp : a.species.compareTo(b.species);
+    });
+
+    return Column(
+      children: [
+        _buildIndexSearchField(
+          controller: _hierarchySearchController,
+          hint: 'Filter classes and methods...',
+          onChanged: (v) => setState(() => _hierarchyQuery = v),
+        ),
+        Expanded(
+          child: filtered.isEmpty
+              ? const Center(
+                  child: Text(
+                    'No classes match the filter.',
+                    style: TextStyle(color: AgiTheme.egaMuted),
+                  ),
+                )
+              : ListView.builder(
+                  padding: const EdgeInsets.all(12),
+                  itemCount: filtered.length,
+                  itemBuilder: (ctx, i) {
+                    final cls = filtered[i];
+                    final depth = depths[cls.name] ?? 0;
+                    final title = cls.superClassName != null
+                        ? '${cls.name} : ${cls.superClassName}'
+                        : cls.name;
+                    return Padding(
+                      padding: EdgeInsets.only(left: depth * 14.0),
+                      child: ExpansionTile(
+                        tilePadding: EdgeInsets.zero,
+                        title: Text(
+                          title,
+                          style: const TextStyle(
+                            color: AgiTheme.egaWhite,
+                            fontFamily: 'Courier',
+                            fontSize: 14,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        subtitle: Text(
+                          'script ${cls.scriptNumber} \u2022 ${cls.methods.length} methods \u2022 ${cls.propertyNames.length} properties',
+                          style: const TextStyle(
+                            color: AgiTheme.egaMuted,
+                            fontSize: 12,
+                          ),
+                        ),
+                        children: [
+                          for (final m in cls.methods)
+                            ListTile(
+                              dense: true,
+                              leading: const Icon(
+                                Icons.code,
+                                color: AgiTheme.egaCyan,
+                                size: 16,
+                              ),
+                              title: Text(
+                                m.selectorName,
+                                style: const TextStyle(
+                                  color: AgiTheme.egaAmber,
+                                  fontFamily: 'Courier',
+                                  fontSize: 13,
+                                ),
+                              ),
+                              subtitle: Text(
+                                '0x${m.offset.toRadixString(16).padLeft(4, "0")}',
+                                style: const TextStyle(
+                                  color: AgiTheme.egaMuted,
+                                  fontSize: 11,
+                                ),
+                              ),
+                              onTap: () =>
+                                  _navigateToCode(cls.scriptNumber, m.offset),
+                            ),
+                          if (cls.propertyNames.isNotEmpty)
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+                              child: Align(
+                                alignment: Alignment.centerLeft,
+                                child: Text(
+                                  cls.propertyNames.join(', '),
+                                  style: const TextStyle(
+                                    color: AgiTheme.egaMuted,
+                                    fontFamily: 'Courier',
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
+
+  // --- TAB 6: Selector implementations & references ---
+  Widget _buildReferencesTab() {
+    final index = _codeIndex;
+    if (index == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _codeIndex == null && !_codeIndexLoading) {
+          _ensureCodeIndex();
+        }
+      });
+      return _indexStatusOrNull();
+    }
+
+    final selected = _selectedSelectorName;
+    if (selected != null) {
+      final impls = index.implementationsBySelector[selected] ?? const [];
+      final refs = index.referencesBySelector[selected] ?? const [];
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+            color: const Color(0xFF131B2A),
+            child: Row(
+              children: [
+                IconButton(
+                  icon: const Icon(
+                    Icons.arrow_back,
+                    color: AgiTheme.egaCyan,
+                    size: 20,
+                  ),
+                  tooltip: 'Back to selectors',
+                  onPressed: () => setState(() => _selectedSelectorName = null),
+                ),
+                Text(
+                  selected,
+                  style: const TextStyle(
+                    color: AgiTheme.egaWhite,
+                    fontFamily: 'Courier',
+                    fontSize: 16,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: ListView(
+              padding: const EdgeInsets.all(16),
+              children: [
+                Text(
+                  'Implemented by (${impls.length})',
+                  style: const TextStyle(
+                    color: AgiTheme.egaCyan,
+                    fontSize: 14,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                if (impls.isEmpty)
+                  const Text(
+                    'No implementations found.',
+                    style: TextStyle(color: AgiTheme.egaMuted),
+                  )
+                else
+                  for (final impl in impls)
+                    ListTile(
+                      dense: true,
+                      title: Text(
+                        impl.ownerName,
+                        style: const TextStyle(color: AgiTheme.egaWhite),
+                      ),
+                      subtitle: Text(
+                        'script ${impl.scriptNumber} \u2022 0x${impl.offset.toRadixString(16).padLeft(4, "0")}',
+                        style: const TextStyle(color: AgiTheme.egaMuted),
+                      ),
+                      trailing: Text(
+                        impl.isClass ? 'class' : 'instance',
+                        style: const TextStyle(
+                          color: AgiTheme.egaMuted,
+                          fontSize: 11,
+                        ),
+                      ),
+                      onTap: () =>
+                          _navigateToCode(impl.scriptNumber, impl.offset),
+                    ),
+                const SizedBox(height: 24),
+                Text(
+                  'Referenced from (${refs.length})',
+                  style: const TextStyle(
+                    color: AgiTheme.egaCyan,
+                    fontSize: 14,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                if (refs.isEmpty)
+                  const Text(
+                    'No references found.',
+                    style: TextStyle(color: AgiTheme.egaMuted),
+                  )
+                else
+                  for (final ref in refs)
+                    ListTile(
+                      dense: true,
+                      title: Text(
+                        'script ${ref.scriptNumber}',
+                        style: const TextStyle(color: AgiTheme.egaWhite),
+                      ),
+                      subtitle: Text(
+                        ref.contextLabel.isEmpty
+                            ? '0x${ref.address.toRadixString(16).padLeft(4, "0")}'
+                            : 'script ${ref.scriptNumber} \u2022 ${ref.contextLabel}',
+                        style: const TextStyle(color: AgiTheme.egaMuted),
+                      ),
+                      trailing: Text(
+                        '0x${ref.address.toRadixString(16).padLeft(4, "0")}',
+                        style: const TextStyle(
+                          color: AgiTheme.egaMuted,
+                          fontFamily: 'Courier',
+                          fontSize: 11,
+                        ),
+                      ),
+                      onTap: () =>
+                          _navigateToCode(ref.scriptNumber, ref.address),
+                    ),
+              ],
+            ),
+          ),
+        ],
+      );
+    }
+
+    final q = _referencesQuery.trim().toLowerCase();
+    final names = index.selectorNames
+        .where((n) => q.isEmpty || n.toLowerCase().contains(q))
+        .toList();
+
+    return Column(
+      children: [
+        _buildIndexSearchField(
+          controller: _referencesSearchController,
+          hint: 'Filter selectors...',
+          onChanged: (v) => setState(() => _referencesQuery = v),
+        ),
+        Expanded(
+          child: names.isEmpty
+              ? const Center(
+                  child: Text(
+                    'No selectors match the filter.',
+                    style: TextStyle(color: AgiTheme.egaMuted),
+                  ),
+                )
+              : ListView.builder(
+                  padding: const EdgeInsets.all(12),
+                  itemCount: names.length,
+                  itemBuilder: (ctx, i) {
+                    final name = names[i];
+                    final implCount =
+                        index.implementationsBySelector[name]?.length ?? 0;
+                    final refCount =
+                        index.referencesBySelector[name]?.length ?? 0;
+                    return ListTile(
+                      dense: true,
+                      title: Text(
+                        name,
+                        style: const TextStyle(
+                          color: AgiTheme.egaAmber,
+                          fontFamily: 'Courier',
+                          fontSize: 13,
+                        ),
+                      ),
+                      subtitle: Text(
+                        '$implCount implementations \u2022 $refCount references',
+                        style: const TextStyle(
+                          color: AgiTheme.egaMuted,
+                          fontSize: 12,
+                        ),
+                      ),
+                      onTap: () => setState(() => _selectedSelectorName = name),
+                    );
+                  },
+                ),
+        ),
+      ],
     );
   }
 
@@ -1195,8 +1739,11 @@ class _SciScriptBrowserScreenState
     final filtered = _searchQuery.isEmpty
         ? entries
         : entries
-            .where((e) => e.value.toLowerCase().contains(_searchQuery.toLowerCase()))
-            .toList();
+              .where(
+                (e) =>
+                    e.value.toLowerCase().contains(_searchQuery.toLowerCase()),
+              )
+              .toList();
 
     return ListView.builder(
       controller: _stringsScrollController,
@@ -1270,10 +1817,30 @@ class _SciScriptBrowserScreenState
             ),
             child: DataTable(
               columns: const [
-                DataColumn(label: Text('Index', style: TextStyle(color: AgiTheme.egaMuted))),
-                DataColumn(label: Text('Offset', style: TextStyle(color: AgiTheme.egaMuted))),
-                DataColumn(label: Text('Symbol', style: TextStyle(color: AgiTheme.egaMuted))),
-                DataColumn(label: Text('Action', style: TextStyle(color: AgiTheme.egaMuted))),
+                DataColumn(
+                  label: Text(
+                    'Index',
+                    style: TextStyle(color: AgiTheme.egaMuted),
+                  ),
+                ),
+                DataColumn(
+                  label: Text(
+                    'Offset',
+                    style: TextStyle(color: AgiTheme.egaMuted),
+                  ),
+                ),
+                DataColumn(
+                  label: Text(
+                    'Symbol',
+                    style: TextStyle(color: AgiTheme.egaMuted),
+                  ),
+                ),
+                DataColumn(
+                  label: Text(
+                    'Action',
+                    style: TextStyle(color: AgiTheme.egaMuted),
+                  ),
+                ),
               ],
               rows: List.generate(script.exports.length, (i) {
                 final offset = script.exports[i];
@@ -1285,7 +1852,12 @@ class _SciScriptBrowserScreenState
 
                 return DataRow(
                   cells: [
-                    DataCell(Text('$i', style: const TextStyle(color: AgiTheme.egaWhite))),
+                    DataCell(
+                      Text(
+                        '$i',
+                        style: const TextStyle(color: AgiTheme.egaWhite),
+                      ),
+                    ),
                     DataCell(
                       Text(
                         '0x${offset.toRadixString(16).padLeft(4, "0")}',
@@ -1335,15 +1907,35 @@ class _SciScriptBrowserScreenState
             ),
             child: DataTable(
               columns: const [
-                DataColumn(label: Text('Index', style: TextStyle(color: AgiTheme.egaMuted))),
-                DataColumn(label: Text('Initial Value', style: TextStyle(color: AgiTheme.egaMuted))),
-                DataColumn(label: Text('Type', style: TextStyle(color: AgiTheme.egaMuted))),
+                DataColumn(
+                  label: Text(
+                    'Index',
+                    style: TextStyle(color: AgiTheme.egaMuted),
+                  ),
+                ),
+                DataColumn(
+                  label: Text(
+                    'Initial Value',
+                    style: TextStyle(color: AgiTheme.egaMuted),
+                  ),
+                ),
+                DataColumn(
+                  label: Text(
+                    'Type',
+                    style: TextStyle(color: AgiTheme.egaMuted),
+                  ),
+                ),
               ],
               rows: List.generate(script.locals.length, (i) {
                 final reg = script.locals[i];
                 return DataRow(
                   cells: [
-                    DataCell(Text('local$i', style: const TextStyle(color: AgiTheme.egaWhite))),
+                    DataCell(
+                      Text(
+                        'local$i',
+                        style: const TextStyle(color: AgiTheme.egaWhite),
+                      ),
+                    ),
                     DataCell(
                       Text(
                         reg.isPointer
@@ -1359,7 +1951,9 @@ class _SciScriptBrowserScreenState
                       Text(
                         reg.isPointer ? 'Pointer' : 'Integer',
                         style: TextStyle(
-                          color: reg.isPointer ? AgiTheme.egaMagenta : AgiTheme.egaWhite,
+                          color: reg.isPointer
+                              ? AgiTheme.egaMagenta
+                              : AgiTheme.egaWhite,
                         ),
                       ),
                     ),

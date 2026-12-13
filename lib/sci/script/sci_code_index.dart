@@ -1,0 +1,440 @@
+// Whole-game SCI code index: class hierarchy + selector cross-references.
+//
+// Everything is derived from game resources at runtime via a fresh
+// SciSegManager/SciSelectors pair (mirroring SciGameEngine.initializeGame);
+// nothing is persisted.
+
+import 'package:flutter_agigame/sci/engine/sci_kernel.dart';
+import 'package:flutter_agigame/sci/engine/sci_seg_manager.dart';
+import 'package:flutter_agigame/sci/engine/sci_selectors.dart';
+import 'package:flutter_agigame/sci/engine/sci_types.dart';
+import 'package:flutter_agigame/sci/loader/resource_type.dart';
+import 'package:flutter_agigame/sci/loader/volume.dart';
+import 'package:flutter_agigame/sci/script/sci_disassembler.dart';
+import 'package:flutter_agigame/sci/script/sci_object.dart';
+
+/// A single method defined on a class.
+final class SciIndexedMethod {
+  final String selectorName;
+  final int selectorId;
+  final int offset;
+
+  const SciIndexedMethod({
+    required this.selectorName,
+    required this.selectorId,
+    required this.offset,
+  });
+}
+
+/// A class in the game's hierarchy.
+final class SciIndexedClass {
+  final String name;
+  final int species;
+  final int scriptNumber;
+  final int offset;
+  final String? superClassName;
+  final List<SciIndexedMethod> methods;
+  final List<String> propertyNames;
+
+  const SciIndexedClass({
+    required this.name,
+    required this.species,
+    required this.scriptNumber,
+    required this.offset,
+    required this.superClassName,
+    required this.methods,
+    required this.propertyNames,
+  });
+}
+
+/// Any object (class or instance) defined in a script.
+final class SciIndexedObject {
+  final String name;
+  final int scriptNumber;
+  final int offset;
+  final String? className;
+  final bool isClass;
+
+  const SciIndexedObject({
+    required this.name,
+    required this.scriptNumber,
+    required this.offset,
+    required this.className,
+    required this.isClass,
+  });
+}
+
+/// A `pushi #selector` reference site found in disassembly.
+final class SciSelectorReference {
+  final String selectorName;
+  final int scriptNumber;
+  final String contextLabel;
+  final int address;
+
+  const SciSelectorReference({
+    required this.selectorName,
+    required this.scriptNumber,
+    required this.contextLabel,
+    required this.address,
+  });
+}
+
+/// The built whole-game index.
+final class SciCodeIndex {
+  final List<SciIndexedClass> classes;
+  final List<SciIndexedObject> objects;
+  final Map<String, List<SciIndexedClass>> classesByName;
+  final Map<
+    String,
+    List<({String ownerName, int scriptNumber, int offset, bool isClass})>
+  >
+  implementationsBySelector;
+  final Map<String, List<SciSelectorReference>> referencesBySelector;
+  final int scriptsParsed;
+  final int scriptsFailed;
+
+  const SciCodeIndex({
+    required this.classes,
+    required this.objects,
+    required this.classesByName,
+    required this.implementationsBySelector,
+    required this.referencesBySelector,
+    required this.scriptsParsed,
+    required this.scriptsFailed,
+  });
+
+  /// Sorted union of selector names that are implemented or referenced.
+  List<String> get selectorNames {
+    final names = <String>{
+      ...implementationsBySelector.keys,
+      ...referencesBySelector.keys,
+    }.toList()..sort();
+    return names;
+  }
+}
+
+/// Resolves a class/superclass register to a class name.
+///
+/// After instantiation the register is usually a pointer to the class
+/// object; numeric registers are species ids resolved through the class
+/// table. Returns null when unresolved, a null register, or 0xFFFF.
+String? _resolveClassName(SciSegManager segManager, SciReg reg) {
+  if (reg.isNull) return null;
+  if (reg.isPointer) {
+    final obj = segManager.getObject(reg);
+    if (obj?.nameString != null && obj!.nameString!.isNotEmpty) {
+      return obj.nameString;
+    }
+    return null;
+  }
+  if (reg.isNumber) {
+    final species = reg.toUint16();
+    if (species == 0xFFFF) return null;
+    final addr = segManager.getClassAddress(species);
+    if (addr.isNull) return null;
+    final obj = segManager.getObject(addr);
+    if (obj?.nameString != null && obj!.nameString!.isNotEmpty) {
+      return obj.nameString;
+    }
+  }
+  return null;
+}
+
+String _objectName(SciSegManager segManager, SciObject obj) {
+  if (obj.nameString != null && obj.nameString!.isNotEmpty) {
+    return obj.nameString!;
+  }
+  return segManager.getObjectName(obj.pos);
+}
+
+/// Cleans a disassembler label line into a context label.
+///
+/// Method labels look like `'\nName::selector:   ; Method at 0x..'`;
+/// procedure labels look like `'\n; --- Procedure export_0 (...) ---'`;
+/// object headers look like `'; Class Name (...)'`. Separators
+/// (`; ===...`) and the script banner return null so they never become
+/// the current context.
+String? _cleanContextLabel(String rawLabel) {
+  var text = rawLabel.trim();
+  if (text.isEmpty) return null;
+
+  final isComment = text.startsWith(';');
+  if (isComment) {
+    text = text.substring(1).trim();
+    // Strip runs of '=' / '-' decoration from either end.
+    text = text.replaceAll(RegExp(r'^[=\-\s]+'), '');
+    text = text.replaceAll(RegExp(r'[=\-\s]+$'), '');
+    if (text.isEmpty) return null;
+    if (text.startsWith('SCRIPT ')) return null;
+    return text;
+  }
+
+  // Method label: drop the trailing '; Method at ...' annotation and ':'.
+  final commentAt = text.indexOf(' ;');
+  if (commentAt >= 0) text = text.substring(0, commentAt).trim();
+  if (text.endsWith(':')) text = text.substring(0, text.length - 1).trim();
+  return text.isEmpty ? null : text;
+}
+
+/// Builds a whole-game SCI code index for [vol].
+///
+/// Instantiates every script resource with a fresh segment manager and
+/// disassembles each one. [onProgress] is called after every script with
+/// `(done, total)`; the loop yields to the event loop every 4 scripts so
+/// callers can show progress.
+Future<SciCodeIndex> buildSciCodeIndex(
+  SciVolumeManager vol, {
+  void Function(int done, int total)? onProgress,
+}) async {
+  final segManager = SciSegManager(
+    volumeManager: vol,
+    isEarlySci0: vol.isEarlySci0,
+  );
+  final selectors = SciSelectors();
+  final kernel = SciKernel()..selectors = selectors;
+
+  if (vol.hasResource(SciResourceType.vocab, 996)) {
+    try {
+      segManager.loadClassTable(vol.getResource(SciResourceType.vocab, 996));
+    } catch (_) {}
+  }
+  if (vol.hasResource(SciResourceType.vocab, 997)) {
+    try {
+      selectors.loadVocab997(
+        vol.getResource(SciResourceType.vocab, 997),
+        isEarlySci0: vol.isEarlySci0,
+      );
+    } catch (_) {}
+  }
+
+  final scriptNumbers =
+      vol.resourceMap
+          .entriesForType(SciResourceType.script)
+          .map((e) => e.id.number)
+          .toList()
+        ..sort();
+  final total = scriptNumbers.length;
+
+  final referencesBySelector = <String, List<SciSelectorReference>>{};
+  final seenRefs = <String>{};
+  final instantiated = <int, int>{}; // scriptNumber -> segmentId
+
+  var scriptsParsed = 0;
+  var scriptsFailed = 0;
+  var done = 0;
+
+  for (final n in scriptNumbers) {
+    try {
+      final script = segManager.instantiateScript(n, vol);
+      scriptsParsed++;
+      instantiated[n] = script.segmentId;
+    } catch (_) {
+      scriptsFailed++;
+    }
+    done++;
+
+    // Disassemble every successfully instantiated script and harvest
+    // selector references. A pushi (opcode 0x1C) whose operand0
+    // resolves to a real selector name in VOCAB.997 (the same test
+    // the disassembler uses to print '#selector') becomes a
+    // reference only when a send/self/super (0x25/0x2A/0x2B) follows
+    // within a few instructions — the selector is pushed last
+    // before the send. Counting every pushi would also count plain
+    // integer pushes whose value coincides with a selector ID
+    // (e.g. pushi 0 reading as 'species').
+    final segId = instantiated[n];
+    if (segId != null) {
+      try {
+        final script = segManager.loadedScripts[segId];
+        if (script != null) {
+          final context = SciDisassemblyContext(
+            script: script,
+            selectors: selectors,
+            segManager: segManager,
+            kernel: kernel,
+          );
+          final lines = SciDisassembler(context).disassembleScript();
+          var contextLabel = '';
+          // Pending pushi-selector candidates awaiting a send-family
+          // instruction; each entry has a remaining window of
+          // instruction lines before it expires uncounted.
+          final pending = <({String name, int address, String label, int ttl})>[];
+          for (final line in lines) {
+            if (line.isLabel) {
+              final cleaned = _cleanContextLabel(line.label ?? '');
+              if (cleaned != null) contextLabel = cleaned;
+              pending.clear();
+              continue;
+            }
+            final instr = line.instruction;
+            if (instr == null) continue;
+            if (instr.opcode == 0x25 ||
+                instr.opcode == 0x2A ||
+                instr.opcode == 0x2B) {
+              for (final p in pending) {
+                final key = '${p.name}|$n|${p.address}';
+                if (!seenRefs.add(key)) continue;
+                referencesBySelector
+                    .putIfAbsent(p.name, () => [])
+                    .add(
+                      SciSelectorReference(
+                        selectorName: p.name,
+                        scriptNumber: n,
+                        contextLabel: p.label,
+                        address: p.address,
+                      ),
+                    );
+              }
+              pending.clear();
+              continue;
+            }
+            if (instr.opcode == 0x1C && instr.operands.isNotEmpty) {
+              final selectorName =
+                  selectors.getSelectorName(instr.operands[0]);
+              if (!selectorName.startsWith('sel_')) {
+                pending.add(
+                  (name: selectorName, address: line.address, label: contextLabel, ttl: 8),
+                );
+              }
+              continue;
+            }
+            // Any other instruction ages pending candidates.
+            for (var i = pending.length - 1; i >= 0; i--) {
+              final p = pending[i];
+              if (p.ttl <= 1) {
+                pending.removeAt(i);
+              } else {
+                pending[i] = (name: p.name, address: p.address, label: p.label, ttl: p.ttl - 1);
+              }
+            }
+          }
+        }
+      } catch (_) {
+        // Disassembly is best-effort; instantiation already counted.
+      }
+    }
+
+    onProgress?.call(done, total);
+    if (done % 4 == 0) {
+      await Future<void>.delayed(Duration.zero);
+    }
+  }
+
+  // ---- Classes (from the class table, now fully instantiated) ----
+  final classes = <SciIndexedClass>[];
+  final classEntries = segManager.classAddresses.entries.toList()
+    ..sort((a, b) => a.key.compareTo(b.key));
+  for (final entry in classEntries) {
+    final species = entry.key;
+    final addr = entry.value;
+    final obj = segManager.getObject(addr);
+    if (obj == null) continue;
+
+    final scriptNumber =
+        segManager.loadedScripts[addr.segment]?.scriptNumber ??
+        (species >= 0 && species < segManager.classScripts.length
+            ? segManager.classScripts[species]
+            : -1);
+
+    final methods =
+        obj.methods.entries
+            .map(
+              (m) => SciIndexedMethod(
+                selectorName: selectors.getSelectorName(m.key),
+                selectorId: m.key,
+                offset: m.value,
+              ),
+            )
+            .toList()
+          ..sort((a, b) {
+            final byName = a.selectorName.compareTo(b.selectorName);
+            return byName != 0 ? byName : a.offset.compareTo(b.offset);
+          });
+    final propertyNames = obj.baseVars
+        .map((id) => selectors.getSelectorName(id))
+        .toList();
+
+    classes.add(
+      SciIndexedClass(
+        name: _objectName(segManager, obj),
+        species: species,
+        scriptNumber: scriptNumber,
+        offset: obj.pos.offset,
+        superClassName: _resolveClassName(segManager, obj.superClass),
+        methods: methods,
+        propertyNames: propertyNames,
+      ),
+    );
+  }
+  classes.sort((a, b) {
+    final byName = a.name.compareTo(b.name);
+    return byName != 0 ? byName : a.species.compareTo(b.species);
+  });
+
+  final classesByName = <String, List<SciIndexedClass>>{};
+  for (final c in classes) {
+    classesByName.putIfAbsent(c.name, () => []).add(c);
+  }
+
+  // ---- All objects + implementations ----
+  final objects = <SciIndexedObject>[];
+  final implementationsBySelector =
+      <
+        String,
+        List<({String ownerName, int scriptNumber, int offset, bool isClass})>
+      >{};
+  final loadedScripts = segManager.loadedScripts.values.toList()
+    ..sort((a, b) => a.scriptNumber.compareTo(b.scriptNumber));
+  for (final script in loadedScripts) {
+    final scriptObjects = script.objects.values.toList()
+      ..sort((a, b) => a.pos.offset.compareTo(b.pos.offset));
+    for (final obj in scriptObjects) {
+      final name = _objectName(segManager, obj);
+      objects.add(
+        SciIndexedObject(
+          name: name,
+          scriptNumber: script.scriptNumber,
+          offset: obj.pos.offset,
+          className: _resolveClassName(segManager, obj.species),
+          isClass: obj.isClass,
+        ),
+      );
+      final methodEntries = obj.methods.entries.toList()
+        ..sort((a, b) => a.value.compareTo(b.value));
+      for (final m in methodEntries) {
+        final selectorName = selectors.getSelectorName(m.key);
+        implementationsBySelector.putIfAbsent(selectorName, () => []).add((
+          ownerName: name,
+          scriptNumber: script.scriptNumber,
+          offset: m.value,
+          isClass: obj.isClass,
+        ));
+      }
+    }
+  }
+  for (final list in implementationsBySelector.values) {
+    list.sort((a, b) {
+      final byScript = a.scriptNumber.compareTo(b.scriptNumber);
+      if (byScript != 0) return byScript;
+      final byOffset = a.offset.compareTo(b.offset);
+      if (byOffset != 0) return byOffset;
+      return a.ownerName.compareTo(b.ownerName);
+    });
+  }
+  for (final list in referencesBySelector.values) {
+    list.sort((a, b) {
+      final byScript = a.scriptNumber.compareTo(b.scriptNumber);
+      return byScript != 0 ? byScript : a.address.compareTo(b.address);
+    });
+  }
+
+  return SciCodeIndex(
+    classes: classes,
+    objects: objects,
+    classesByName: classesByName,
+    implementationsBySelector: implementationsBySelector,
+    referencesBySelector: referencesBySelector,
+    scriptsParsed: scriptsParsed,
+    scriptsFailed: scriptsFailed,
+  );
+}
