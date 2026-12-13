@@ -152,6 +152,18 @@ absent, following the existing `MT32EMU_ROM_DIR` convention. Exit
 gate: harness reproduces identity (FFI vs FFI = zero error) and is
 wired as a skipped-by-default package test.
 
+Phase 2 finding (recorded 2026-12-08): munt is nondeterministic
+in-process — `TVP::nextPitch` calls libc `rand()` (unseeded) for
+timer jitter, so sequential renders in one process diverge
+(measured: single-note rmsError ≈ 1.2 LSB, combined-script
+correlation ≈ 0.979), while renders in fresh processes are
+bit-identical. The identity gate therefore compares renders across
+processes, and the in-process delta is recorded as the oracle
+noise floor: Dart-vs-FFI tolerances in Phase 3 must be wider than
+this floor to mean anything. The port implements the TVP jitter
+with a per-instance seeded PRNG (deliberate deviation: deterministic
+per instance, which upstream is not).
+
 **Phase 3 — Port mt32emu in dependency order**, each step landing
 with unit tests and, where audible, a harness checkpoint:
 
