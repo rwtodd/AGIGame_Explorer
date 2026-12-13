@@ -109,5 +109,79 @@ void main() {
       expect(find.textContaining('ALL LIVE OBJECTS'), findsWidgets);
       expect(find.text(firstName), findsWidgets);
     });
+
+    testWidgets('Send Trace tab captures sends while the dialog is open',
+        (tester) async {
+      final pq2Dir = Directory('reference_games/police-quest-2');
+      if (!pq2Dir.existsSync()) {
+        markTestSkipped('PQ2 reference tree missing');
+        return;
+      }
+      final pq2 = SciGameEngine(
+        volumeManager: SciVolumeManager.fromDirectory(pq2Dir.path),
+      );
+      addTearDown(pq2.dispose);
+      pq2.initializeGame();
+      pq2.restartGame();
+      var inRoom = false;
+      for (var t = 0; t < 120; t++) {
+        pq2.tick();
+        if (pq2.kernel.currentPic?.picNumber == 1 &&
+            pq2.kernel.currentCast.isNotEmpty) {
+          inRoom = true;
+          break;
+        }
+      }
+      expect(inRoom, isTrue);
+      pq2.pause();
+
+      final observersBefore = pq2.vm.observers.length;
+
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() => tester.view.resetPhysicalSize());
+      addTearDown(() => tester.view.resetDevicePixelRatio());
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SciDebugInspectorDialog(engine: pq2),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(pq2.vm.observers.length, observersBefore + 1,
+          reason: 'dialog registers exactly one send observer');
+
+      await tester.tap(find.text('Send Trace'));
+      await tester.pumpAndSettle();
+
+      // Determinism: doit is guaranteed within a few ticks, so turn the
+      // capture-time Hide doit filter off, then drive ticks directly
+      // (engine.resume() would rely on the periodic tick timer).
+      await tester.tap(find.byType(Switch));
+      await tester.pumpAndSettle();
+      pq2.resume();
+      for (var t = 0; t < 5; t++) {
+        pq2.tick();
+      }
+      pq2.pause();
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('.doit('), findsWidgets);
+      final header = tester.widget<Text>(find.textContaining('captured'));
+      final captured = int.tryParse(
+        header.data!.split('/').last.trim().split(' ').first,
+      );
+      expect(captured, isNotNull);
+      expect(captured!, greaterThan(0));
+
+      // Disposing the dialog unregisters the observer: no dispatch work
+      // is added while the inspector is closed.
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+      expect(pq2.vm.observers.length, observersBefore);
+    });
   });
 }

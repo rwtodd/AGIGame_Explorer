@@ -9,6 +9,7 @@ import 'package:flutter_agigame/audio/opl/sci_adlib_patch.dart';
 import 'package:flutter_agigame/audio/opl/sci_adlib_pcm_source.dart';
 import 'package:flutter_agigame/audio/opl/sci_adlib_renderer.dart';
 import 'package:flutter_agigame/sci/engine/sci_game_engine.dart';
+import 'package:flutter_agigame/sci/engine/sci_vm.dart';
 import 'package:flutter_agigame/sci/engine/sci_seg_manager.dart';
 import 'package:flutter_agigame/sci/engine/sci_selectors.dart';
 import 'package:flutter_agigame/sci/engine/sci_sound.dart';
@@ -198,6 +199,61 @@ SciLiveObjectsModel buildSciLiveObjectRows(
   return SciLiveObjectsModel(castRows: castRows, groups: groups);
 }
 
+/// Resolves the object that implements [selectorId] for sends to [receiver],
+/// mirroring `SciObject.lookupMethod` (the VM's dispatch walk): the receiver's
+/// own methods first (clones excluded, matching the VM), then up the
+/// superclass chain — `superClass`, falling back to `species` for instances —
+/// resolving pointer registers via [SciSegManager.getObject] and species
+/// numbers via [SciSegManager.getClass]. Pure resolution: loads no scripts.
+/// Returns null when nothing in the chain defines the selector (kernel-only
+/// selectors, property-only sends, dead/disposed receivers).
+({int scriptNumber, int methodOffset, String ownerName})?
+    resolveSciSendImplementation(
+  SciSegManager segMan,
+  SciReg receiver,
+  int selectorId,
+) {
+  var sel = selectorId;
+  if (segMan.isEarlySci0) sel &= ~1;
+
+  SciObject? resolveReg(SciReg reg) {
+    if (reg.isNull) return null;
+    if (reg.isPointer) return segMan.getObject(reg);
+    return segMan.getClass(reg.toUint16());
+  }
+
+  final visited = <String>{};
+  var obj = segMan.getObject(receiver);
+  var hops = 0;
+  while (obj != null && hops < 32) {
+    hops++;
+    final key = '${obj.pos.segment}:${obj.pos.offset}';
+    if (!visited.add(key)) return null;
+
+    if (!obj.isClone) {
+      final offset = obj.methods[sel];
+      if (offset != null) {
+        final scriptNumber = segMan.loadedScripts[obj.pos.segment]?.scriptNumber;
+        if (scriptNumber == null) return null;
+        final name = obj.nameString;
+        return (
+          scriptNumber: scriptNumber,
+          methodOffset: offset,
+          ownerName: (name != null && name.isNotEmpty)
+              ? name
+              : segMan.getObjectName(obj.pos),
+        );
+      }
+    }
+
+    final parent = obj.isClass
+        ? resolveReg(obj.superClass)
+        : (resolveReg(obj.superClass) ?? resolveReg(obj.species));
+    obj = parent;
+  }
+  return null;
+}
+
 /// Modal diagnostic inspector for SCI0 game execution.
 ///
 /// Displays real-time cycle statistics, VM execution stack trace,
@@ -222,6 +278,28 @@ class SciDebugInspectorDialog extends StatefulWidget {
 
   @override
   State<SciDebugInspectorDialog> createState() => _SciDebugInspectorDialogState();
+}
+
+/// One captured message send in the Send Trace tab. The receiver name is
+/// resolved at capture time because the receiver may be disposed later.
+final class _SciSendTraceEntry {
+  final int seq;
+  final SciReg receiverReg;
+  final String receiverName;
+  final int selectorId;
+  final String selectorName;
+  final int argc;
+  final List<SciReg> argv;
+
+  const _SciSendTraceEntry({
+    required this.seq,
+    required this.receiverReg,
+    required this.receiverName,
+    required this.selectorId,
+    required this.selectorName,
+    required this.argc,
+    required this.argv,
+  });
 }
 
 /// Copied sound-slot summary for the Audio tab (captured, not live).
@@ -332,9 +410,23 @@ final class _AudioSnapshot {
 
 class _SciDebugInspectorDialogState extends State<SciDebugInspectorDialog>
     with SingleTickerProviderStateMixin {
+  static const int _sendTraceTabIndex = 5;
+  static const int _sendTraceCap = 500;
+
   late final TabController _tabController;
   final TextEditingController _logFilterController = TextEditingController();
   final TextEditingController _objectFilterController = TextEditingController();
+  final TextEditingController _sendTraceFilterController = TextEditingController();
+
+  // Send Trace tab state. The observer is registered only for this dialog's
+  // lifetime, so a closed inspector adds no work to VM dispatch.
+  late final SciVmBaseObserver _sendTraceObserver;
+  final List<_SciSendTraceEntry> _sendTrace = [];
+  int _sendTraceSeq = 0;
+  int _sendTraceCapturedTotal = 0;
+  bool _sendTraceRecording = true;
+  bool _sendTraceHideDoit = true;
+  DateTime _lastSendTraceUiUpdate = DateTime.fromMillisecondsSinceEpoch(0);
 
   _AudioSnapshot? _audioSnapshot;
   int _audioSideIndex = 0;
@@ -346,13 +438,59 @@ class _SciDebugInspectorDialogState extends State<SciDebugInspectorDialog>
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 5, vsync: this);
+    _tabController = TabController(length: 6, vsync: this);
+    _sendTraceObserver = SciVmBaseObserver(onSend: _onSendTraced);
+    widget.engine.vm.addObserver(_sendTraceObserver);
     widget.engine.addListener(_onEngineUpdate);
     _audioSnapshot = _captureAudioSnapshot();
   }
 
+  /// Captures one VM send. Appends run regardless of the active tab (so the
+  /// ring keeps filling while browsing elsewhere); setState is throttled to
+  /// at most every 200 ms and only while the Send Trace tab is showing.
+  void _onSendTraced(
+    SciReg target,
+    int selectorId,
+    String selectorName,
+    int argc,
+    List<SciReg> argv,
+  ) {
+    if (!_sendTraceRecording) return;
+    // 'doit' is sent to every cast member every cycle and would churn the
+    // ring in seconds, so Hide doit filters at capture time.
+    if (_sendTraceHideDoit && selectorName == 'doit') return;
+    final segMan = widget.engine.segManager;
+    final receiverName = segMan.getObject(target) == null
+        ? 'obj@${target.segment}:${target.offset}'
+        : segMan.getObjectName(target);
+    _sendTraceSeq++;
+    _sendTraceCapturedTotal++;
+    _sendTrace.add(
+      _SciSendTraceEntry(
+        seq: _sendTraceSeq,
+        receiverReg: target,
+        receiverName: receiverName,
+        selectorId: selectorId,
+        selectorName: selectorName,
+        argc: argc,
+        argv: List<SciReg>.unmodifiable(argv),
+      ),
+    );
+    if (_sendTrace.length > _sendTraceCap) {
+      _sendTrace.removeAt(0);
+    }
+    if (!mounted || _tabController.index != _sendTraceTabIndex) return;
+    final now = DateTime.now();
+    if (now.difference(_lastSendTraceUiUpdate) < const Duration(milliseconds: 200)) {
+      return;
+    }
+    _lastSendTraceUiUpdate = now;
+    setState(() {});
+  }
+
   @override
   void dispose() {
+    widget.engine.vm.removeObserver(_sendTraceObserver);
     widget.engine.removeListener(_onEngineUpdate);
     widget.engine.kernel.captureDebugLogs = false;
     widget.engine.vm.captureDebugLogs = false;
@@ -361,6 +499,7 @@ class _SciDebugInspectorDialogState extends State<SciDebugInspectorDialog>
     _tabController.dispose();
     _logFilterController.dispose();
     _objectFilterController.dispose();
+    _sendTraceFilterController.dispose();
     super.dispose();
   }
 
@@ -530,6 +669,10 @@ class _SciDebugInspectorDialogState extends State<SciDebugInspectorDialog>
                     text:
                         'Objects (${engine.segManager.loadedScripts.values.fold<int>(0, (s, sc) => s + sc.objects.length) + engine.segManager.clones.length})',
                   ),
+                  const Tab(
+                    icon: Icon(Icons.send, size: 16),
+                    text: 'Send Trace',
+                  ),
                 ],
               ),
             ),
@@ -544,6 +687,7 @@ class _SciDebugInspectorDialogState extends State<SciDebugInspectorDialog>
                   _buildKernelLogsTab(engine),
                   _buildAudioTab(),
                   _buildObjectsTab(engine),
+                  _buildSendTraceTab(engine),
                 ],
               ),
             ),
@@ -1171,6 +1315,189 @@ class _SciDebugInspectorDialogState extends State<SciDebugInspectorDialog>
           fontFamily: 'Courier',
           fontSize: 10,
           fontWeight: FontWeight.bold,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSendTraceTab(SciGameEngine engine) {
+    final query = _sendTraceFilterController.text.trim().toLowerCase();
+    final shown = <_SciSendTraceEntry>[
+      for (final e in _sendTrace)
+        if (query.isEmpty ||
+            e.receiverName.toLowerCase().contains(query) ||
+            e.selectorName.toLowerCase().contains(query))
+          e,
+    ];
+
+    return Padding(
+      padding: const EdgeInsets.all(12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              OutlinedButton.icon(
+                icon: Icon(
+                  _sendTraceRecording ? Icons.stop : Icons.play_arrow,
+                  size: 14,
+                  color: _sendTraceRecording ? AgiTheme.egaAmber : AgiTheme.egaGreen,
+                ),
+                label: Text(
+                  _sendTraceRecording ? 'Stop' : 'Record',
+                  style: TextStyle(
+                    color:
+                        _sendTraceRecording ? AgiTheme.egaAmber : AgiTheme.egaGreen,
+                    fontSize: 12,
+                  ),
+                ),
+                style: OutlinedButton.styleFrom(
+                  side: BorderSide(
+                      color:
+                          _sendTraceRecording ? AgiTheme.egaAmber : AgiTheme.egaGreen),
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                ),
+                onPressed: () =>
+                    setState(() => _sendTraceRecording = !_sendTraceRecording),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                icon: const Icon(Icons.delete_outline, size: 14, color: AgiTheme.egaCyan),
+                label: const Text(
+                  'Clear',
+                  style: TextStyle(color: AgiTheme.egaCyan, fontSize: 12),
+                ),
+                style: OutlinedButton.styleFrom(
+                  side: const BorderSide(color: AgiTheme.egaCyan),
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                ),
+                onPressed: () => setState(() {
+                  _sendTrace.clear();
+                  _sendTraceCapturedTotal = 0;
+                }),
+              ),
+              const SizedBox(width: 12),
+              const Text(
+                'Hide doit',
+                style: TextStyle(color: AgiTheme.egaWhite, fontFamily: 'Courier', fontSize: 12),
+              ),
+              Switch(
+                value: _sendTraceHideDoit,
+                onChanged: (v) => setState(() => _sendTraceHideDoit = v),
+              ),
+              const Spacer(),
+              Text(
+                '${shown.length} shown / $_sendTraceCapturedTotal captured',
+                style: const TextStyle(
+                    color: AgiTheme.egaMuted, fontFamily: 'Courier', fontSize: 11),
+              ),
+            ],
+          ),
+          const Text(
+            'Hide doit filters at capture time: doit is sent to every cast member '
+            'each cycle and would churn the ring in seconds. Turning it off '
+            'starts capturing doit from then on; earlier entries are unaffected.',
+            style: TextStyle(color: AgiTheme.egaMuted, fontFamily: 'Courier', fontSize: 10),
+          ),
+          const SizedBox(height: 8),
+          SizedBox(
+            height: 32,
+            child: TextField(
+              controller: _sendTraceFilterController,
+              onChanged: (_) => setState(() {}),
+              style: const TextStyle(
+                color: AgiTheme.egaWhite,
+                fontFamily: 'Courier',
+                fontSize: 12,
+              ),
+              decoration: InputDecoration(
+                hintText: 'Filter by receiver or selector name...',
+                hintStyle: const TextStyle(color: AgiTheme.egaMuted, fontSize: 12),
+                prefixIcon: const Icon(Icons.search, color: AgiTheme.egaMuted, size: 16),
+                contentPadding: EdgeInsets.zero,
+                filled: true,
+                fillColor: const Color(0xFF131926),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(4),
+                  borderSide: const BorderSide(color: AgiTheme.egaBorder),
+                ),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(4),
+                  borderSide: const BorderSide(color: AgiTheme.egaBorder),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Expanded(
+            child: shown.isEmpty
+                ? const Center(
+                    child: Text(
+                      'No sends captured. (Paused? Resume or Step 1 Tick.)',
+                      style: TextStyle(color: AgiTheme.egaMuted, fontFamily: 'Courier'),
+                    ),
+                  )
+                : Container(
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF131926),
+                      borderRadius: BorderRadius.circular(4),
+                      border: Border.all(color: AgiTheme.egaBorder),
+                    ),
+                    // Newest first, so the latest sends are visible without
+                    // scrolling.
+                    child: ListView.builder(
+                      padding: const EdgeInsets.all(8),
+                      itemCount: shown.length,
+                      itemBuilder: (context, i) =>
+                          _buildSendTraceRow(engine, shown[shown.length - 1 - i]),
+                    ),
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSendTraceRow(SciGameEngine engine, _SciSendTraceEntry entry) {
+    final argvText = entry.argv.map((r) => r.toString()).join(', ');
+    final truncated =
+        argvText.length > 80 ? '${argvText.substring(0, 80)}…' : argvText;
+    final label =
+        '#${entry.seq} ${entry.receiverName}.${entry.selectorName}(${entry.argc})'
+        '${truncated.isEmpty ? '' : ' [$truncated]'}';
+    return InkWell(
+      // Resolution walks the superclass chain, so it runs lazily on tap
+      // rather than per row build.
+      onTap: () {
+        final resolved = resolveSciSendImplementation(
+          engine.segManager,
+          entry.receiverReg,
+          entry.selectorId,
+        );
+        if (resolved == null) {
+          _showToast('No implementation found (kernel/disposed)');
+          return;
+        }
+        Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => SciScriptBrowserScreen(
+              initialScriptNumber: resolved.scriptNumber,
+              initialObjectOffset: resolved.methodOffset,
+              volumeManager: engine.volumeManager,
+            ),
+          ),
+        );
+      },
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 2),
+        child: Text(
+          label,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(
+            color: AgiTheme.egaWhite,
+            fontFamily: 'Courier',
+            fontSize: 11,
+          ),
         ),
       ),
     );
