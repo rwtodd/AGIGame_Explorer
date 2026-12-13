@@ -12,6 +12,7 @@ import 'package:flutter_agigame/ui/screens/browsers/logic_browser_screen.dart';
 import 'package:flutter_agigame/ui/screens/browsers/objects_browser_screen.dart';
 import 'package:flutter_agigame/ui/screens/browsers/pic_browser_screen.dart';
 import 'package:flutter_agigame/ui/screens/browsers/sci_script_browser_screen.dart';
+import 'package:flutter_agigame/ui/screens/browsers/sci_sound_browser_screen.dart';
 import 'package:flutter_agigame/ui/screens/browsers/sound_browser_screen.dart';
 import 'package:flutter_agigame/ui/screens/browsers/view_browser_screen.dart';
 import 'package:flutter_agigame/ui/screens/browsers/words_browser_screen.dart';
@@ -624,6 +625,13 @@ class _LauncherScreenState extends ConsumerState<LauncherScreen> {
                             (info.resourceCounts['SOUND Tracks'] ?? 0).toString(),
                             Icons.music_note,
                             AgiTheme.egaAmber,
+                            onTap: () {
+                              Navigator.of(context).push(
+                                MaterialPageRoute(
+                                  builder: (_) => const SciSoundBrowserScreen(),
+                                ),
+                              );
+                            },
                           ),
                           _buildMetricTile(
                             'VOCAB Dictionary',
