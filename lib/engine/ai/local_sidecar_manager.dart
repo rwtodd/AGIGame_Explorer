@@ -17,6 +17,14 @@ class LocalSidecarDefaults {
   /// Expected EmbeddingGemma 2 vector width; used to recognize a compatible server.
   static const int expectedDimensions = 768;
 
+  /// Minimum llama.cpp build that knows the `gemma-embedding2`
+  /// architecture (llama.cpp PR #30054). This is a floor, not an
+  /// exact pin: any later build is accepted without re-audition.
+  /// Raise it only when a future model needs a newer architecture.
+  /// Kept in sync with `minLlamaServerBuild` in
+  /// `tool/fetch_llama_server.dart`.
+  static const int minServerBuild = 11454;
+
   static Uri weightsDownloadUri(String repo, String file) =>
       Uri.parse('https://huggingface.co/$repo/resolve/main/$file');
 }
@@ -85,6 +93,11 @@ class LocalSidecarManager {
   /// PATH lookup for the server binary; injectable for hermetic tests.
   final Future<String?> Function(String name) locateOnPath;
 
+  /// Reports the llama.cpp build number of a server binary
+  /// (`llama-server --version`), or null when it cannot be
+  /// determined. Injectable for hermetic tests.
+  final Future<int?> Function(String binaryPath) probeServerBuild;
+
   /// Well-known install prefixes searched after bundle locations.
   /// Injectable (default `[]` on Windows) so tests stay hermetic.
   final List<String> systemSearchPaths;
@@ -100,11 +113,13 @@ class LocalSidecarManager {
     this.weightsPathOverride,
     this.port = LocalSidecarDefaults.defaultPort,
     Future<String?> Function(String name)? locateOnPath,
+    Future<int?> Function(String binaryPath)? probeServerBuild,
     List<String>? systemSearchPaths,
   })  : _httpClient = httpClient ?? HttpClient(),
         _processRunner = processRunner ?? IoSidecarProcessRunner(),
         supportDir = supportDir ?? defaultSupportDir(),
         locateOnPath = locateOnPath ?? _defaultLocateOnPath,
+        probeServerBuild = probeServerBuild ?? _defaultProbeServerBuild,
         systemSearchPaths = systemSearchPaths ??
             (Platform.isWindows
                 ? const []
@@ -112,6 +127,20 @@ class LocalSidecarManager {
                     '/opt/homebrew/bin/llama-server',
                     '/usr/local/bin/llama-server',
                   ]);
+
+  /// Parses `build NNNNN` from `llama-server --version`; null when
+  /// the binary cannot run or reports no build (e.g. self-built).
+  static Future<int?> _defaultProbeServerBuild(String binaryPath) async {
+    try {
+      final result = await Process.run(binaryPath, ['--version'])
+          .timeout(const Duration(seconds: 10));
+      final match =
+          RegExp(r'build (\d+)').firstMatch('${result.stdout}${result.stderr}');
+      return match == null ? null : int.tryParse(match.group(1)!);
+    } catch (_) {
+      return null;
+    }
+  }
 
   static Future<String?> _defaultLocateOnPath(String name) async {
     try {
@@ -187,6 +216,20 @@ class LocalSidecarManager {
       );
     }
 
+    // 2b. Enforce the llama.cpp build floor: older binaries cannot
+    // load the gemma-embedding2 weights and would otherwise fail
+    // opaquely during startup. Any build at or above the floor is
+    // accepted; an undeterminable build (self-built) proceeds and
+    // is gated by the embedding-dimension probe instead.
+    final build = await probeServerBuild(binary);
+    if (build != null && build < LocalSidecarDefaults.minServerBuild) {
+      throw SidecarUnavailable(
+        'llama-server at $binary is build b$build, but the embedding '
+        'model needs llama.cpp b${LocalSidecarDefaults.minServerBuild} '
+        'or later. Please upgrade llama.cpp.',
+      );
+    }
+
     // 3. Ensure weights are on disk.
     onStatus?.call('Checking embedding model…');
     final weights = await _ensureWeights(onDownloadProgress, onStatus);
@@ -199,7 +242,17 @@ class LocalSidecarManager {
 
     // 5. Spawn and wait for readiness.
     onStatus?.call('Starting local AI server…');
-    final args = ['--model', weights, '--port', '$port', '--embeddings'];
+    // Loopback-only by construction: never expose the sidecar on
+    // the LAN, regardless of the server binary's own default host.
+    final args = [
+      '--model',
+      weights,
+      '--host',
+      '127.0.0.1',
+      '--port',
+      '$port',
+      '--embeddings',
+    ];
     try {
       _ownedProcess = await _processRunner.start(binary, args);
     } catch (e) {

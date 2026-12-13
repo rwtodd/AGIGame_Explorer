@@ -1,7 +1,7 @@
 /// Bundles `llama-server` into a built Flutter macOS app (or next to a
 /// Windows build) so the sandboxed release app can execute its sidecar.
 ///
-/// Prerequisites: `dart tool/fetch_llama_server.dart --pin bNNNN` (populates
+/// Prerequisites: `dart tool/fetch_llama_server.dart` (default known-good pin) (populates
 /// `third_party/llama-server/<platform>/` with the server plus sibling libs).
 ///
 /// Usage:
@@ -59,7 +59,7 @@ Future<void> main(List<String> args) async {
   final source = File('${sourceDir.path}/$binaryName');
   if (!source.existsSync()) {
     stderr.writeln(
-      'Missing ${source.path}. Run `dart tool/fetch_llama_server.dart --pin bNNNN` first.',
+      'Missing ${source.path}. Run `dart tool/fetch_llama_server.dart` (default known-good pin) first.',
     );
     exitCode = 2;
     return;

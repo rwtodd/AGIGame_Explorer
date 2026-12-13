@@ -145,6 +145,7 @@ void main() {
     LocalSidecarManager makeManager({
       required _ProbeHttpClient http,
       required _FakeRunner runner,
+      int? serverBuild = 11712,
     }) {
       return LocalSidecarManager(
         httpClient: http,
@@ -152,6 +153,7 @@ void main() {
         supportDir: Directory('${tempDir.path}/support'),
         binaryPathOverride: fakeBinary.path,
         weightsPathOverride: fakeWeights.path,
+        probeServerBuild: (_) async => serverBuild,
         systemSearchPaths: const [],
       );
     }
@@ -184,6 +186,10 @@ void main() {
         runner.startedArgs,
         containsAll(['--model', fakeWeights.path, '--embeddings']),
       );
+      // Loopback-only by construction.
+      final hostAt = runner.startedArgs.indexOf('--host');
+      expect(hostAt, isNonNegative);
+      expect(runner.startedArgs[hostAt + 1], '127.0.0.1');
       expect(manager.ownsServer, isTrue);
       expect(manager.ownedPid, equals(4242));
       expect(uri.port, equals(LocalSidecarDefaults.defaultPort));
@@ -237,6 +243,55 @@ void main() {
       expect(runner.startedExe, equals(fakeBinary.path));
       expect(manager.ownsServer, isTrue);
       expect(uri.port, equals(LocalSidecarDefaults.defaultPort));
+    });
+
+    test('refuses a server binary below the llama.cpp build floor', () async {
+      final http = _ProbeHttpClient([null, 768]);
+      final runner = _FakeRunner();
+      final manager = makeManager(
+        http: http,
+        runner: runner,
+        serverBuild: LocalSidecarDefaults.minServerBuild - 1,
+      );
+
+      await expectLater(
+        manager.ensureRunning(),
+        throwsA(
+          isA<SidecarUnavailable>().having(
+            (e) => e.message,
+            'message',
+            allOf(
+              contains('b${LocalSidecarDefaults.minServerBuild - 1}'),
+              contains('b${LocalSidecarDefaults.minServerBuild}'),
+              contains('or later'),
+            ),
+          ),
+        ),
+      );
+      expect(runner.startedExe, isNull);
+    });
+
+    test('accepts a server binary exactly at the build floor', () async {
+      final http = _ProbeHttpClient([null, 768]);
+      final runner = _FakeRunner();
+      final manager = makeManager(
+        http: http,
+        runner: runner,
+        serverBuild: LocalSidecarDefaults.minServerBuild,
+      );
+
+      await manager.ensureRunning();
+      expect(runner.startedExe, equals(fakeBinary.path));
+    });
+
+    test('unknown build (self-built) proceeds to the dims probe', () async {
+      final http = _ProbeHttpClient([null, 768]);
+      final runner = _FakeRunner();
+      final manager = makeManager(http: http, runner: runner, serverBuild: null);
+
+      await manager.ensureRunning();
+      expect(runner.startedExe, equals(fakeBinary.path));
+      expect(manager.ownsServer, isTrue);
     });
 
     test('throws SidecarUnavailable when no binary can be resolved', () async {

@@ -23,7 +23,11 @@ Nobody ever starts, stops, or configures a server by hand.
   embeddings (e.g. the user's own `llama-server`), it is reused and **never**
   shut down by the app.
 - **Spawn when needed.** Otherwise the app launches its bundled `llama-server`
-  with `--model <weights> --port <port> --embeddings`.
+  with `--model <weights> --host 127.0.0.1 --port <port> --embeddings`
+  (loopback-only by construction, whatever the binary's own default host is).
+  Before spawning, the binary's build is checked against the floor below;
+  anything older is refused with an upgrade message instead of failing
+  opaquely at model load.
 - **Kill only what it spawned.** Engine `dispose()` (and explicit shutdown)
   terminates owned servers; adopted ones are left running.
 - **Crash safety.** An owned server records `local_ai_server.json`
@@ -54,6 +58,11 @@ executed, so release builds bundle the server:
 ```sh
 dart tool/fetch_llama_server.dart            # -> third_party/llama-server/
 ```
+
+With no `--pin` this fetches the last auditioned known-good tag
+(`defaultPin` in the tool, SHA-256 verified). `--pin bNNNN` accepts any
+build at or above the floor below — routine llama.cpp releases do not
+need re-auditioning or a pin-table edit to be usable.
 
 - **macOS:** copy `third_party/llama-server/macos-arm64/llama-server` into
   `MyApp.app/Contents/Resources/` and re-sign with the helper entitlements:
@@ -90,7 +99,12 @@ adopted (`ownsServer == false`), and shutting the app down leaves it running.
 Homebrew 0.6.0 (build 11429) — fail with
 `unknown model architecture: 'gemma-embedding2'`; Homebrew 0.7.0
 (build 11669) was verified working end-to-end (model loads, `/v1/embeddings`
-serves 768-dim vectors).
+serves 768-dim vectors). b11454 is enforced as a **floor** (known-good-or-later,
+not an exact pin) in two places: `LocalSidecarDefaults.minServerBuild` at
+runtime and `minLlamaServerBuild` in `tool/fetch_llama_server.dart`. Raise
+it only when a future model needs a newer architecture; a binary whose
+build cannot be determined (self-built) is not blocked by the floor and is
+gated by the 768-dim probe instead.
 The weights URL above was verified live (`embeddinggemma-2-Q8_0.gguf`,
 ~310 MB).
 

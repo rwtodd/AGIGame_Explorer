@@ -1,19 +1,26 @@
 /// Provides a releasable `llama-server` binary for bundling with the app.
 ///
 /// Strategy:
-/// - Default: download a pinned upstream release asset with `--pin bNNNN`.
+/// - Default: download an upstream release asset: the last
+///   auditioned known-good tag ([defaultPin]) when `--pin` is
+///   omitted, or any later tag passed with `--pin bNNNN`. Pins are
+///   a floor, not an exact lock: any build >= [minLlamaServerBuild]
+///   (the first with `gemma-embedding2` support) is accepted, so
+///   routine llama.cpp releases do not need re-auditioning. Move
+///   the floor only when a future model needs a newer architecture.
 ///   Release archives are self-contained (dylibs/DLLs included with working
 ///   relative rpaths), which is what makes them safe to bundle — unlike a
 ///   Homebrew install, whose absolute `/opt/homebrew/opt/...` dylib links
 ///   would break on machines without Homebrew.
 /// - `--local`: reuse a Homebrew `llama-server` whose build is new enough to
-///   know the `gemma-embedding2` architecture (>= [_minBuild]). For local
-///   smoke-testing only, never for release bundling.
+///   know the `gemma-embedding2` architecture (>= [minLlamaServerBuild]).
+///   For local smoke-testing only, never for release bundling.
 ///
 /// Usage:
 /// ```sh
-/// dart tool/fetch_llama_server.dart --pin b11712        # all platforms
-/// dart tool/fetch_llama_server.dart --pin b11712 --macos
+/// dart tool/fetch_llama_server.dart                     # default pin, all platforms
+/// dart tool/fetch_llama_server.dart --pin b12100        # any build >= the floor
+/// dart tool/fetch_llama_server.dart --pin b12100 --macos
 /// dart tool/fetch_llama_server.dart --local             # dev shortcut
 /// ```
 ///
@@ -31,8 +38,32 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 
-/// First llama.cpp build containing `gemma-embedding2` support (PR #30054).
-const int _minBuild = 11454;
+/// First llama.cpp build containing `gemma-embedding2` support
+/// (PR #30054). A floor, not an exact pin: every later build is
+/// accepted. Kept in sync with `LocalSidecarDefaults.minServerBuild`
+/// in `lib/engine/ai/local_sidecar_manager.dart`, which enforces
+/// the same floor at runtime.
+const int minLlamaServerBuild = 11454;
+
+/// Last auditioned known-good release tag, fetched when `--pin` is
+/// omitted. Must have entries in [pinnedArchiveSha256]. Bumping it
+/// is routine maintenance, not a requirement: later builds work
+/// via an explicit `--pin` without touching this default.
+const String defaultPin = 'b11712';
+
+/// Parses the build number from a release tag (`b11712` -> 11712),
+/// or null for tags that carry no build number.
+int? buildOfTag(String tag) {
+  final match = RegExp(r'^b(\d+)$').firstMatch(tag.trim());
+  return match == null ? null : int.tryParse(match.group(1)!);
+}
+
+/// Whether [tag] names a build at or above [minLlamaServerBuild].
+/// Tags with no parseable build number do not meet the floor.
+bool tagMeetsFloor(String tag) {
+  final build = buildOfTag(tag);
+  return build != null && build >= minLlamaServerBuild;
+}
 
 /// Pinned SHA-256 digests of upstream release archives, keyed by release
 /// tag, then by asset filename.
@@ -106,9 +137,10 @@ Future<void> main(List<String> args) async {
         exitCode = 2;
         return;
       }
-      final found = await _localBinaryAtLeast(_minBuild);
+      final found = await _localBinaryAtLeast(minLlamaServerBuild);
       if (found == null) {
-        stderr.writeln('No Homebrew llama-server >= b$_minBuild; pass --pin bNNNN.');
+        stderr.writeln(
+            'No Homebrew llama-server >= b$minLlamaServerBuild; pass --pin bNNNN.');
         exitCode = 2;
         return;
       }
@@ -120,8 +152,12 @@ Future<void> main(List<String> args) async {
       continue;
     }
 
-    if (pin == null) {
-      stderr.writeln('Pass --pin bNNNN (or --local for a dev shortcut on macOS).');
+    pin ??= defaultPin;
+    if (!tagMeetsFloor(pin)) {
+      stderr.writeln(
+          'Pin $pin is below the minimum supported llama.cpp build '
+          'b$minLlamaServerBuild (first with gemma-embedding2 support); '
+          'pass --pin bNNNN with NNNN >= $minLlamaServerBuild.');
       exitCode = 2;
       return;
     }

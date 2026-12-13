@@ -61,4 +61,35 @@ void main() {
       );
     });
   });
+
+  group('build floor (known-good-or-later pinning)', () {
+    test('buildOfTag parses bNNNN tags', () {
+      expect(fetch.buildOfTag('b11712'), 11712);
+      expect(fetch.buildOfTag('b11454'), fetch.minLlamaServerBuild);
+      expect(fetch.buildOfTag('1.2.3'), isNull);
+      expect(fetch.buildOfTag('master'), isNull);
+    });
+
+    test('tagMeetsFloor accepts the floor and everything later', () {
+      expect(fetch.tagMeetsFloor('b11454'), isTrue);
+      expect(fetch.tagMeetsFloor('b99999'), isTrue);
+      expect(fetch.tagMeetsFloor('b11453'), isFalse);
+      expect(fetch.tagMeetsFloor('b9000'), isFalse);
+      expect(fetch.tagMeetsFloor('master'), isFalse);
+    });
+
+    test('default pin meets the floor and has pinned digests', () {
+      expect(fetch.tagMeetsFloor(fetch.defaultPin), isTrue);
+      expect(
+        fetch.expectedArchiveSha256(fetch.defaultPin,
+            'llama-${fetch.defaultPin}-bin-macos-arm64.tar.gz'),
+        isNotNull,
+      );
+      expect(
+        fetch.expectedArchiveSha256(fetch.defaultPin,
+            'llama-${fetch.defaultPin}-bin-win-cpu-x64.zip'),
+        isNotNull,
+      );
+    });
+  });
 }
