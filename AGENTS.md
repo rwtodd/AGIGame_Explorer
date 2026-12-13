@@ -5,7 +5,7 @@
 This project is deliberately run as a two-model team:
 
 - **The lead session plans, decides, and reviews.** Planning, design decisions, decomposition, synthesis, and final review of any delegated output are the lead's job, done inline. The lead does not check off work on a child's self-reported success: it reviews the diff and independently re-runs the item's verification (see §3).
-- **Bounded execution steps are delegated to Ember subagents.** A custom agent type named `ember-worker` is defined in `.agents/agents/ember-worker.md` and is pinned to `muse-ember-1.0`. Use `subagent_type: "ember-worker"` when you spawn.
+- **Bounded execution steps are delegated to Ember subagents.** A custom agent type named `ember-worker` is defined in `.agents/agents/ember-worker.md` and is pinned to `muse-ember-1.1`. Use `subagent_type: "ember-worker"` when you spawn.
 
 Delegate when a step is bounded, independently verifiable, and fully specifiable in one self-contained brief (objective, exact files/scope, constraints, required result shape — children share nothing from this session): searching/reading/summarizing named files, inventories, extraction/tabulation, running `dart analyze` and scoped tests and reporting output faithfully, and small precisely described edits together with their tests (e.g. one ranked item from `doc/review_followups.md`).
 
@@ -13,7 +13,7 @@ Do NOT delegate: the plan itself or any design decision, judging between alterna
 
 Batch independent subtasks in parallel and keep each small — one concern, a bounded set of files. After spawning, wait for and read the results; verify proportionately (spot-check edits against the files, rerun the test/validator a child reports).
 
-**Workflow fallback (if children are not landing on Ember):** definition-carried model selection has been unreliable on some Muse Code builds for workflow children. If there is reason to believe workflow children are running on the lead model instead of Ember (check the `/subagents` and `/workflows` usage views), pin the model per child call: every child invocation must carry both `agentType: "ember-worker"` and `model: "muse-ember-1.0"`. Tell the user you have done this and why.
+**Workflow fallback (if children are not landing on Ember):** definition-carried model selection has been unreliable on some Muse Code builds for workflow children. If there is reason to believe workflow children are running on the lead model instead of Ember (check the `/subagents` and `/workflows` usage views), pin the model per child call: every child invocation must carry both `agentType: "ember-worker"` and `model: "muse-ember-1.1"`. Tell the user you have done this and why.
 
 ---
 

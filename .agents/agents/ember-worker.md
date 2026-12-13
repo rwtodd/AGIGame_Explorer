@@ -1,7 +1,7 @@
 ---
 name: ember-worker
 description: Bounded execution worker for the flutter_agigame workspace, running on Muse Ember. Use for small, well-specified steps the lead hands down; searching, reading and summarizing named files, inventories, extraction and tabulation, running dart analyze / scoped flutter tests and reporting output, and small precisely described edits with their tests.
-model: muse-ember-1.0
+model: muse-ember-1.1
 effort: medium
 ---
 

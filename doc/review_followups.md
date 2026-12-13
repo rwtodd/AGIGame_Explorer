@@ -652,7 +652,7 @@ not yet wired into the game painter):
   the spike passes the acceptance goldens against the slice path.
 
 Worker agents for this plan run on the cheaper worker model
-(`muse-ember-1.0`, configured by the maintainer) with the lead agent
+(`muse-ember-1.1`, configured by the maintainer) with the lead agent
 monitoring: the lead reviews every worker diff, independently re-runs
 the item's Verify test plus the scoped suite above, and does not check
 the box on a worker's self-reported green.
