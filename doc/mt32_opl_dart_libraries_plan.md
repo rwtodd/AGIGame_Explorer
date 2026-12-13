@@ -111,7 +111,7 @@ ownership-transferred buffers (Phase 4).
   F0..F7 SysEx, audio leaves via `render(Int16List, frames)` at the
   native 32 kHz rate. The app keeps its own resampling and track
   dispatch. V1 deliberately excludes float rendering and arbitrary
-  output rates (munt's internal SRC is a later phase);
+  output rates (munt's internal SRC arrives in Phase 4.5);
   tracker-relevant extras that are cheap once the Synth is ported —
   ROM identification/version, active partial count, LCD display
   text — are in scope as read-only queries.
@@ -208,6 +208,43 @@ current goal scope; recorded for completeness). AOT benchmarks of
 worst-case render cost; then the isolate facades in both packages
 with sample-exact isolate-vs-inline tests.
 
+**Phase 4.5 — Float rendering and higher sample rates**
+(added 2026-12-08). Determine whether the two V1 exclusions are
+feasible in Dart and implement them if so:
+
+1. *Feasibility gate first* (shares Phase 4's benchmark harness):
+   measure worst-case render throughput of the existing integer
+   path (32 partials sustained, AOT binary) as a multiple of
+   realtime. Float rendering is feasible if a prototype float wave
+   generator sustains the same order of magnitude without
+   per-sample allocation; 96 kHz OVERSAMPLED needs roughly 3× the
+   native-rate throughput plus the accurate-LPF cost, so it is
+   feasible only with comfortable headroom (target ≥4× realtime
+   at the oversampled rate). Record the measured numbers here
+   either way; a negative verdict ends the phase with the
+   exclusions documented as permanent-for-now.
+2. *Float (double) rendering*: port `LA32FloatMath` +
+   `LA32FloatWaveGenerator`, the float `BReverbModel` path, and
+   the float `Partial`/renderer branches; expose
+   `RendererType.float` and a `Float32List` render entry on
+   `Mt32Synth`. Dart computes in 64-bit doubles where upstream
+   uses `float`, so gates are perceptual metrics vs the FFI oracle
+   in float mode, not bit-exactness.
+3. *Analog output modes*: port `Analog.cpp` filters (Coarse and
+   Accurate LPFs) so COARSE (32 kHz), ACCURATE (48 kHz) and
+   OVERSAMPLED (96 kHz) become selectable, replacing the current
+   ArgumentError for non-digital modes.
+4. *Arbitrary output rate*: port `SampleRateConverter` + the
+   `srchelper` resamplers so `setStereoOutputSamplerate` accepts
+   host rates (e.g. 44.1/48 kHz) with upstream conversion-quality
+   levels. Note the app does not need this (it resamples
+   externally); it serves tracker/library consumers.
+
+Exit gates: oracle differential per new path (float mode and each
+analog mode vs FFI munt configured identically, tolerances set
+from the Phase 2 noise floor), throughput re-measured at each new
+rate, existing integer/digital-only gates unchanged.
+
 **Phase 5 — Integrate into flutter_agigame; deprecate FFI.**
 Kernel MT-32 session gains a backend choice (Dart synth default,
 FFI selectable for A/B during soak); retarget SCI/MT-32 tests;
@@ -247,7 +284,7 @@ package; GitHub split whenever directed.
   scope for the pure-Dart packages.
 - Open defaults: `opl2` license (BSD-3/MIT), package names
   (`mt32emu_dart`, `opl2`), arbitrary-rate/float MT-32 rendering
-  excluded from V1.
+  excluded from V1 (scheduled as Phase 4.5).
 
 ## Sources
 
