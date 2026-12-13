@@ -40,9 +40,9 @@ final class Mt32Script {
   final int totalFrames;
 
   Mt32Script(List<Mt32ScriptEvent> events, this.totalFrames)
-      : events = List.unmodifiable(
-          [...events]..sort((a, b) => a.frame.compareTo(b.frame)),
-        );
+    : events = List.unmodifiable(
+        [...events]..sort((a, b) => a.frame.compareTo(b.frame)),
+      );
 
   /// Renders the whole script, splitting at event frames so queued
   /// messages take effect at exact sample positions.
@@ -96,9 +96,17 @@ Uint8List rolandDt1(int address24, List<int> data) {
     sum += b & 0xFF;
   }
   return Uint8List.fromList([
-    0xF0, 0x41, 0x10, 0x16, 0x12, a1, a2, a3,
+    0xF0,
+    0x41,
+    0x10,
+    0x16,
+    0x12,
+    a1,
+    a2,
+    a3,
     ...data.map((b) => b & 0xFF),
-    (-sum) & 0x7F, 0xF7,
+    (-sum) & 0x7F,
+    0xF7,
   ]);
 }
 
@@ -116,8 +124,11 @@ int _ms(int ms) => (ms * _rate) ~/ 1000;
 List<Mt32ScriptEvent> syntheticInit() {
   final lcd = 'ORACLE HARNESS      '.codeUnits.take(20).toList();
   return [
-    SysexEvent(0, rolandDt1(kAddrPartialReserve,
-        const [8, 8, 8, 8, 0, 0, 0, 0, 0]), now: true),
+    SysexEvent(
+      0,
+      rolandDt1(kAddrPartialReserve, const [8, 8, 8, 8, 0, 0, 0, 0, 0]),
+      now: true,
+    ),
     SysexEvent(0, rolandDt1(kAddrReverb, const [1, 5, 5]), now: true),
     SysexEvent(0, rolandDt1(kAddrMasterVolume, const [100]), now: true),
     SysexEvent(0, rolandDt1(kAddrLcd, lcd), now: true),
@@ -158,10 +169,12 @@ Mt32Script combinedScript() {
     final base = 48 + ch * 2;
     for (var n = 0; n < 3; n++) {
       final note = base + n * 4;
-      events.add(ShortEvent(
-          _ms(t + n * 180), packShort(0x90 | c, note, 70 + n * 20)));
       events.add(
-          ShortEvent(_ms(t + n * 180 + 150), packShort(0x80 | c, note, 0)));
+        ShortEvent(_ms(t + n * 180), packShort(0x90 | c, note, 70 + n * 20)),
+      );
+      events.add(
+        ShortEvent(_ms(t + n * 180 + 150), packShort(0x80 | c, note, 0)),
+      );
     }
     // Pitch bend sweep on the third note's channel.
     events.add(ShortEvent(_ms(t + 380), packShort(0xE0 | c, 0, 96)));
@@ -169,8 +182,12 @@ Mt32Script combinedScript() {
     t += 550;
   }
   // Queued (not immediate) SysEx reporting mid-stream.
-  events.add(SysexEvent(
-      _ms(t), rolandDt1(kAddrLcd, 'MID-STREAM SYSEX    '.codeUnits.take(20).toList())));
+  events.add(
+    SysexEvent(
+      _ms(t),
+      rolandDt1(kAddrLcd, 'MID-STREAM SYSEX    '.codeUnits.take(20).toList()),
+    ),
+  );
   // Sustain-held chord on channel 1, then release.
   events.add(ShortEvent(_ms(t), packShort(0xB0 | 1, 64, 127)));
   for (final note in [60, 64, 67, 72]) {

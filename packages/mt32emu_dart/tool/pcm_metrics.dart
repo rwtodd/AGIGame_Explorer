@@ -128,13 +128,15 @@ PcmComparison comparePcm(
       stats[5] += av * bv;
     }
     final n = stats[0];
-    segments.add(SegmentMetric(
-      segIndex++,
-      start,
-      n == 0 ? 0.0 : math.sqrt(sq / n),
-      peak,
-      _correlation(stats),
-    ));
+    segments.add(
+      SegmentMetric(
+        segIndex++,
+        start,
+        n == 0 ? 0.0 : math.sqrt(sq / n),
+        peak,
+        _correlation(stats),
+      ),
+    );
     overallSq += sq;
     if (peak > overallPeak) overallPeak = peak;
     for (var k = 0; k < 6; k++) {

@@ -15,9 +15,13 @@
 
 /// Pure-Dart port of munt's libmt32emu (Roland MT-32 emulation).
 ///
-/// Phase 0 placeholder: the port lands in Phase 3 of
-/// `doc/mt32_opl_dart_libraries_plan.md` (flutter_agigame).
+/// The synth itself lands in Phase 3 steps 3-6 of
+/// `doc/mt32_opl_dart_libraries_plan.md` (flutter_agigame); ROM
+/// identification is already public because host applications need
+/// it to select and validate user-supplied ROM images.
 library;
+
+export 'src/rom_info.dart';
 
 /// Upstream munt version this package ports.
 const String mt32emuUpstreamVersion = '2.8.4';

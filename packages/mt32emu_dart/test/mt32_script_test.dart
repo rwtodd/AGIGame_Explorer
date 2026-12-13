@@ -18,9 +18,11 @@ final class RecordingRenderer implements Mt32Renderer {
   @override
   void sendShortMessage(int packed) => log.add((generated, 'msg:$packed'));
   @override
-  void sendSysEx(Uint8List bytes) => log.add((generated, 'sysex:${bytes.length}'));
+  void sendSysEx(Uint8List bytes) =>
+      log.add((generated, 'sysex:${bytes.length}'));
   @override
-  void sendSysExNow(Uint8List bytes) => log.add((generated, 'now:${bytes.length}'));
+  void sendSysExNow(Uint8List bytes) =>
+      log.add((generated, 'now:${bytes.length}'));
   @override
   void renderInto(Int16List out, int frames) {
     log.add((generated, 'render:$frames'));
@@ -78,10 +80,15 @@ void main() {
     expect(out.length, 800);
     expect(fake.generated, 400);
     final renders = fake.log.where((e) => e.$2.startsWith('render:')).toList();
-    expect(renders.map((e) => e.$2).toList(),
-        ['render:100', 'render:150', 'render:150']);
+    expect(renders.map((e) => e.$2).toList(), [
+      'render:100',
+      'render:150',
+      'render:150',
+    ]);
     // Both frame-250 events dispatch before the render that starts at 250.
-    final at250 = fake.log.indexWhere((e) => e.$1 == 250 && e.$2 == 'render:150');
+    final at250 = fake.log.indexWhere(
+      (e) => e.$1 == 250 && e.$2 == 'render:150',
+    );
     final sysexAt = fake.log.indexWhere((e) => e.$2.startsWith('sysex:'));
     expect(sysexAt, lessThan(at250));
   });

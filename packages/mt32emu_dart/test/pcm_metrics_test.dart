@@ -61,8 +61,7 @@ void main() {
   });
 
   test('length mismatch throws', () {
-    expect(() => comparePcm(Int16List(4), Int16List(6)),
-        throwsArgumentError);
+    expect(() => comparePcm(Int16List(4), Int16List(6)), throwsArgumentError);
   });
 
   test('peak and rms helpers', () {

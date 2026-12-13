@@ -19,23 +19,38 @@ import 'package:ffi/ffi.dart';
 import 'mt32_renderer.dart';
 
 typedef _CreateContextNative = Pointer<Void> Function(
-    Pointer<Void> reportHandler, Pointer<Void> instanceData);
+  Pointer<Void> reportHandler,
+  Pointer<Void> instanceData,
+);
 typedef _FreeContextNative = Void Function(Pointer<Void> context);
 typedef _AddRomFileNative = Int32 Function(
-    Pointer<Void> context, Pointer<Utf8> filename);
+  Pointer<Void> context,
+  Pointer<Utf8> filename,
+);
 typedef _OpenSynthNative = Int32 Function(Pointer<Void> context);
 typedef _CloseSynthNative = Void Function(Pointer<Void> context);
 typedef _PlayMsgNative = Int32 Function(Pointer<Void> context, Uint32 msg);
 typedef _PlaySysexNative = Int32 Function(
-    Pointer<Void> context, Pointer<Uint8> sysex, Uint32 len);
+  Pointer<Void> context,
+  Pointer<Uint8> sysex,
+  Uint32 len,
+);
 typedef _PlaySysexNowNative = Void Function(
-    Pointer<Void> context, Pointer<Uint8> sysex, Uint32 len);
+  Pointer<Void> context,
+  Pointer<Uint8> sysex,
+  Uint32 len,
+);
 typedef _RenderBit16sNative = Void Function(
-    Pointer<Void> context, Pointer<Int16> stream, Uint32 len);
+  Pointer<Void> context,
+  Pointer<Int16> stream,
+  Uint32 len,
+);
 typedef _GetSampleRateNative = Uint32 Function(Pointer<Void> context);
 typedef _SetModeNative = Void Function(Pointer<Void> context, Int32 mode);
 typedef _SetQueueSizeNative = Uint32 Function(
-    Pointer<Void> context, Uint32 queueSize);
+  Pointer<Void> context,
+  Uint32 queueSize,
+);
 
 const int _kQueueFull = -6;
 const int _kQueueSize = 8192;
@@ -175,55 +190,58 @@ final class _Bindings {
   final int Function(Pointer<Void>, int) setMidiEventQueueSize;
 
   _Bindings(DynamicLibrary lib)
-      : createContext = lib
-            .lookup<NativeFunction<_CreateContextNative>>(
-                'mt32emu_create_context')
-            .asFunction(),
-        freeContext = lib
-            .lookup<NativeFunction<_FreeContextNative>>(
-                'mt32emu_free_context')
-            .asFunction(),
-        addRomFile = lib
-            .lookup<NativeFunction<_AddRomFileNative>>('mt32emu_add_rom_file')
-            .asFunction(),
-        openSynth = lib
-            .lookup<NativeFunction<_OpenSynthNative>>('mt32emu_open_synth')
-            .asFunction(),
-        closeSynth = lib
-            .lookup<NativeFunction<_CloseSynthNative>>('mt32emu_close_synth')
-            .asFunction(),
-        playMsg = lib
-            .lookup<NativeFunction<_PlayMsgNative>>('mt32emu_play_msg')
-            .asFunction(),
-        playSysex = lib
-            .lookup<NativeFunction<_PlaySysexNative>>('mt32emu_play_sysex')
-            .asFunction(),
-        playSysexNow = lib
-            .lookup<NativeFunction<_PlaySysexNowNative>>(
-                'mt32emu_play_sysex_now')
-            .asFunction(),
-        renderBit16s = lib
-            .lookup<NativeFunction<_RenderBit16sNative>>(
-                'mt32emu_render_bit16s')
-            .asFunction(),
-        getSampleRate = lib
-            .lookup<NativeFunction<_GetSampleRateNative>>(
-                'mt32emu_get_actual_stereo_output_samplerate')
-            .asFunction(),
-        setAnalogOutputMode = lib
-            .lookup<NativeFunction<_SetModeNative>>(
-                'mt32emu_set_analog_output_mode')
-            .asFunction(),
-        setSrcQuality = lib
-            .lookup<NativeFunction<_SetModeNative>>(
-                'mt32emu_set_samplerate_conversion_quality')
-            .asFunction(),
-        selectRendererType = lib
-            .lookup<NativeFunction<_SetModeNative>>(
-                'mt32emu_select_renderer_type')
-            .asFunction(),
-        setMidiEventQueueSize = lib
-            .lookup<NativeFunction<_SetQueueSizeNative>>(
-                'mt32emu_set_midi_event_queue_size')
-            .asFunction();
+    : createContext = lib
+          .lookup<NativeFunction<_CreateContextNative>>(
+            'mt32emu_create_context',
+          )
+          .asFunction(),
+      freeContext = lib
+          .lookup<NativeFunction<_FreeContextNative>>('mt32emu_free_context')
+          .asFunction(),
+      addRomFile = lib
+          .lookup<NativeFunction<_AddRomFileNative>>('mt32emu_add_rom_file')
+          .asFunction(),
+      openSynth = lib
+          .lookup<NativeFunction<_OpenSynthNative>>('mt32emu_open_synth')
+          .asFunction(),
+      closeSynth = lib
+          .lookup<NativeFunction<_CloseSynthNative>>('mt32emu_close_synth')
+          .asFunction(),
+      playMsg = lib
+          .lookup<NativeFunction<_PlayMsgNative>>('mt32emu_play_msg')
+          .asFunction(),
+      playSysex = lib
+          .lookup<NativeFunction<_PlaySysexNative>>('mt32emu_play_sysex')
+          .asFunction(),
+      playSysexNow = lib
+          .lookup<NativeFunction<_PlaySysexNowNative>>('mt32emu_play_sysex_now')
+          .asFunction(),
+      renderBit16s = lib
+          .lookup<NativeFunction<_RenderBit16sNative>>('mt32emu_render_bit16s')
+          .asFunction(),
+      getSampleRate = lib
+          .lookup<NativeFunction<_GetSampleRateNative>>(
+            'mt32emu_get_actual_stereo_output_samplerate',
+          )
+          .asFunction(),
+      setAnalogOutputMode = lib
+          .lookup<NativeFunction<_SetModeNative>>(
+            'mt32emu_set_analog_output_mode',
+          )
+          .asFunction(),
+      setSrcQuality = lib
+          .lookup<NativeFunction<_SetModeNative>>(
+            'mt32emu_set_samplerate_conversion_quality',
+          )
+          .asFunction(),
+      selectRendererType = lib
+          .lookup<NativeFunction<_SetModeNative>>(
+            'mt32emu_select_renderer_type',
+          )
+          .asFunction(),
+      setMidiEventQueueSize = lib
+          .lookup<NativeFunction<_SetQueueSizeNative>>(
+            'mt32emu_set_midi_event_queue_size',
+          )
+          .asFunction();
 }

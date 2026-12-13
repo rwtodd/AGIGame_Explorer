@@ -35,8 +35,7 @@ import 'pcm_metrics.dart';
 /// Resolved oracle inputs (library + ROM paths), or null when absent.
 ({String libraryPath, String controlRom, String pcmRom})? resolveOracle() {
   final env = Platform.environment;
-  final libName =
-      Platform.isWindows ? 'mt32emu.dll' : 'libmt32emu.dylib';
+  final libName = Platform.isWindows ? 'mt32emu.dll' : 'libmt32emu.dylib';
   final libCandidates = <String?>[
     env['MT32EMU_LIBRARY'],
     '../../build/mt32emu/$libName',
@@ -75,7 +74,8 @@ Int16List renderFfi(Mt32Script script) {
   final oracle = resolveOracle();
   if (oracle == null) {
     throw StateError(
-        'oracle unavailable: set MT32EMU_LIBRARY and MT32EMU_ROM_DIR');
+      'oracle unavailable: set MT32EMU_LIBRARY and MT32EMU_ROM_DIR',
+    );
   }
   final renderer = FfiMt32Renderer.open(
     libraryPath: oracle.libraryPath,
@@ -101,31 +101,35 @@ PcmComparison compareFfiVsFfi(Mt32Script script) {
 }
 
 Mt32Script _scriptByName(String name) => switch (name) {
-      'single' => singleNoteScript(),
-      'combined' => combinedScript(),
-      _ => throw ArgumentError('unknown script: $name'),
-    };
+  'single' => singleNoteScript(),
+  'combined' => combinedScript(),
+  _ => throw ArgumentError('unknown script: $name'),
+};
 
 void main(List<String> args) {
   if (resolveOracle() == null) {
     stderr.writeln(
-        'oracle unavailable: set MT32EMU_LIBRARY (or build the library) '
-        'and MT32EMU_ROM_DIR (user-supplied ROMs)');
+      'oracle unavailable: set MT32EMU_LIBRARY (or build the library) '
+      'and MT32EMU_ROM_DIR (user-supplied ROMs)',
+    );
     exitCode = 2;
     return;
   }
   if (args.contains('--render')) {
     final i = args.indexOf('--render');
     final pcm = renderFfi(_scriptByName(args[i + 1]));
-    File(args[i + 2])
-        .writeAsBytesSync(pcm.buffer.asUint8List(pcm.offsetInBytes,
-            pcm.lengthInBytes));
-    stdout.writeln('peak=${pcmPeakAbs(pcm)} '
-        'rms=${pcmRms(pcm).toStringAsFixed(2)} frames=${pcm.length ~/ 2}');
+    File(args[i + 2]).writeAsBytesSync(
+      pcm.buffer.asUint8List(pcm.offsetInBytes, pcm.lengthInBytes),
+    );
+    stdout.writeln(
+      'peak=${pcmPeakAbs(pcm)} '
+      'rms=${pcmRms(pcm).toStringAsFixed(2)} frames=${pcm.length ~/ 2}',
+    );
     return;
   }
-  final which =
-      args.contains('--script') ? args[args.indexOf('--script') + 1] : 'both';
+  final which = args.contains('--script')
+      ? args[args.indexOf('--script') + 1]
+      : 'both';
   final scripts = <String, Mt32Script>{
     if (which == 'single' || which == 'both') 'single': singleNoteScript(),
     if (which == 'combined' || which == 'both') 'combined': combinedScript(),
@@ -135,8 +139,10 @@ void main(List<String> args) {
     final cmp = compareFfiVsFfi(script);
     final ref = renderFfi(script);
     stdout.writeln('[$name] ffi-vs-ffi in-process noise floor: $cmp');
-    stdout.writeln('[$name] reference: peak=${pcmPeakAbs(ref)} '
-        'rms=${pcmRms(ref).toStringAsFixed(2)}');
+    stdout.writeln(
+      '[$name] reference: peak=${pcmPeakAbs(ref)} '
+      'rms=${pcmRms(ref).toStringAsFixed(2)}',
+    );
     // Sanity only: audible and highly correlated. Exact identity is
     // gated cross-process (see header comment).
     if (pcmPeakAbs(ref) == 0 || cmp.correlation < 0.95) ok = false;

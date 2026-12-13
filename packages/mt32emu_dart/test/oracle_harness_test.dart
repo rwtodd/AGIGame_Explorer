@@ -21,7 +21,7 @@ void main() {
   final skipReason = available
       ? false
       : 'libmt32emu and/or ROMs unavailable '
-          '(set MT32EMU_LIBRARY and MT32EMU_ROM_DIR)';
+            '(set MT32EMU_LIBRARY and MT32EMU_ROM_DIR)';
 
   Future<Uint8List> renderInFreshProcess(String script) async {
     final dir = Directory.systemTemp.createTempSync('mt32_oracle');
@@ -38,14 +38,18 @@ void main() {
     return bytes;
   }
 
-  test('single-note: bit-identical across fresh processes, audible',
-      () async {
-    final a = await renderInFreshProcess('single');
-    final b = await renderInFreshProcess('single');
-    expect(a, b, reason: 'fresh-process renders must be identical');
-    final pcm = a.buffer.asInt16List(a.offsetInBytes);
-    expect(pcmPeakAbs(pcm), greaterThan(500));
-  }, skip: skipReason, timeout: const Timeout(Duration(minutes: 3)));
+  test(
+    'single-note: bit-identical across fresh processes, audible',
+    () async {
+      final a = await renderInFreshProcess('single');
+      final b = await renderInFreshProcess('single');
+      expect(a, b, reason: 'fresh-process renders must be identical');
+      final pcm = a.buffer.asInt16List(a.offsetInBytes);
+      expect(pcmPeakAbs(pcm), greaterThan(500));
+    },
+    skip: skipReason,
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
 
   test('combined: in-process noise floor sanity (not identity)', () {
     final script = combinedScript();
