@@ -12,21 +12,50 @@ import 'package:flutter_agigame/audio/midi/sci_mt32_driver.dart';
 import 'package:flutter_agigame/audio/midi/sci_mt32_patch.dart';
 import 'package:flutter_agigame/audio/midi/sci_mt32_pcm_source.dart';
 import 'package:flutter_agigame/audio/midi/sci_mt32_renderer.dart';
+import 'package:flutter_agigame/audio/opl/sci_adlib_driver.dart';
 import 'package:flutter_agigame/audio/opl/sci_adlib_patch.dart';
 import 'package:flutter_agigame/audio/opl/sci_adlib_pcm_source.dart';
 import 'package:flutter_agigame/audio/opl/sci_adlib_renderer.dart';
 import 'package:flutter_agigame/audio/pcm_synthesizer.dart';
+import 'package:flutter_agigame/audio/sci_digital_sample_source.dart';
 import 'package:flutter_agigame/audio/sci_midi_file_builder.dart';
+import 'package:flutter_agigame/audio/wav_encoder.dart';
 import 'package:flutter_agigame/sci/engine/sci_midi_track.dart';
 import 'package:flutter_agigame/sci/engine/sci_sound.dart';
 import 'package:flutter_agigame/sci/loader/resource_type.dart';
 import 'package:flutter_agigame/sci/loader/volume.dart';
 import 'package:flutter_agigame/ui/core/theme.dart';
+import 'package:flutter_agigame/ui/models/user_settings.dart';
 import 'package:flutter_agigame/ui/providers/game_launcher_provider.dart';
 import 'package:flutter_agigame/ui/providers/settings_provider.dart';
+import 'package:flutter_agigame/ui/screens/browsers/sound_browser_screen.dart';
 
 /// Playback/export renditions offered by the SCI sound browser.
-enum SciSoundConfig { adLib, mt32, legacy }
+///
+/// Every value is selectable at all times; availability is reported
+/// per-sound (see `_unavailableReason`) but never gates selection.
+enum SciSoundConfig {
+  adLibStereo,
+  adLibMono,
+  digitalSample,
+  mt32Dart,
+  mt32Ffi,
+  legacyTandy,
+  legacyPcSpeaker,
+  legacyEnhanced,
+  legacyEnhancedReverb,
+  legacyFm,
+}
+
+/// Rendition groups that share one parse of a sound resource.
+enum _RenditionGroup { adLib, mt32, legacy, digital }
+
+/// One lazily opened MT-32 session (per backend) plus its failure.
+class _Mt32Slot {
+  Mt32SynthSession? session;
+  SciMt32Driver? driver;
+  String? error;
+}
 
 class SciSoundBrowserScreen extends ConsumerStatefulWidget {
   final int? initialSoundNumber;
@@ -45,25 +74,37 @@ class SciSoundBrowserScreen extends ConsumerStatefulWidget {
 
 class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
   int _selectedSoundNumber = 0;
-  SciSoundConfig _selectedConfig = SciSoundConfig.adLib;
+  // Default and never auto-switched: selection persists across sounds
+  // and availability changes; unavailable configs stay selectable.
+  SciSoundConfig _selectedConfig = SciSoundConfig.adLibStereo;
 
   late final AgiSoundPlayer _player;
 
+  // Browser-local FM state (initialized from settings in initState,
+  // never written back), mirroring the AGI sound browser.
+  String _fmPresetId = 'neutralKeys';
+  double _fmGain = 1.0;
+  double _fmNoiseGain = 1.0;
+  AgiFmNoiseSource _fmNoiseSource = AgiFmNoiseSource.tandy;
+  List<double> _voiceGains = List<double>.from(kDefaultVoiceGains);
+  List<double> _voicePans = List<double>.from(kDefaultVoicePans);
+
   // Per-screen cached globals (bank / MT-32 patch / ROMs), loaded once.
   bool _globalsLoaded = false;
-  SciAdlibBank? _adLibBank;
+  SciAdlibLoadResult? _adLibResult;
   SciMt32Patch? _mt32Patch;
   String? _mt32PatchReason;
   Mt32RomSet? _mt32Roms;
 
-  // Lazily opened MT-32 session for this screen's lifetime.
-  Mt32SynthSession? _mt32Session;
-  SciMt32Driver? _mt32Driver;
-  String? _mt32SessionError;
+  SciAdlibBank? get _adLibBank => _adLibResult?.bank;
 
-  // Parse cache keyed by (soundNumber, config); failures cached as reasons.
-  final Map<(int, SciSoundConfig), SciParsedSound?> _parseCache = {};
-  final Map<(int, SciSoundConfig), String> _parseErrors = {};
+  // Lazily opened MT-32 sessions, one per backend, for this screen.
+  final Map<SciMt32Backend, _Mt32Slot> _mt32Slots = {};
+
+  // Parse cache keyed by (soundNumber, rendition group); failures
+  // cached as reasons.
+  final Map<(int, _RenditionGroup), SciParsedSound?> _parseCache = {};
+  final Map<(int, _RenditionGroup), String> _parseErrors = {};
 
   @override
   void initState() {
@@ -73,6 +114,20 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
     _player.onFinished = () {
       if (mounted) setState(() {});
     };
+
+    // Initialize browser-local FM state from global settings once
+    // (local copy only), mirroring the AGI sound browser.
+    try {
+      final audio = ref.read(settingsProvider).audio;
+      _fmPresetId = audio.fmPresetId;
+      _fmGain = audio.fmGain;
+      _fmNoiseGain = audio.fmNoiseGain;
+      _fmNoiseSource = audio.fmNoiseSource;
+      _voiceGains = List<double>.from(audio.voiceGains);
+      _voicePans = List<double>.from(audio.voicePans);
+    } catch (_) {
+      // No settings provider in this mount; keep the defaults.
+    }
 
     final vol = ref.read(launcherProvider).sciVolumeManager;
     if (vol != null) {
@@ -84,8 +139,8 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
       } else if (sounds.isNotEmpty) {
         _selectedSoundNumber = sounds.first;
       }
-      _selectedConfig = _firstAvailableConfig(vol, _selectedSoundNumber) ??
-          SciSoundConfig.legacy;
+      // _selectedConfig deliberately stays adLibStereo: selection is
+      // never auto-switched based on availability.
     }
   }
 
@@ -95,13 +150,16 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
     if (widget.soundPlayer == null) {
       _player.dispose();
     }
-    try {
-      _mt32Session?.dispose();
-    } catch (_) {
-      // Session already torn down; nothing else to release.
+    for (final slot in _mt32Slots.values) {
+      try {
+        slot.session?.dispose();
+      } catch (_) {
+        // Session already torn down; nothing else to release.
+      }
+      slot.session = null;
+      slot.driver = null;
     }
-    _mt32Session = null;
-    _mt32Driver = null;
+    _mt32Slots.clear();
     super.dispose();
   }
 
@@ -113,15 +171,6 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
 
   // ---- settings helpers (guarded; the browser must build without them) ----
 
-  SciMt32Backend _mt32Backend() {
-    try {
-      return SciMt32Backend.fromName(
-          ref.read(settingsProvider).audio.mt32Backend);
-    } catch (_) {
-      return SciMt32Backend.dart;
-    }
-  }
-
   String _mt32RomDirectory() {
     try {
       return ref.read(settingsProvider).audio.mt32RomDirectory;
@@ -130,14 +179,77 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
     }
   }
 
-  String _mt32Label() =>
-      'MT-32 (${_mt32Backend().name.toUpperCase()})';
-
   String _configLabel(SciSoundConfig config) => switch (config) {
-        SciSoundConfig.adLib => 'AdLib / Sound Blaster (OPL2)',
-        SciSoundConfig.mt32 => _mt32Label(),
-        SciSoundConfig.legacy => 'Legacy (tone synth)',
+        SciSoundConfig.adLibStereo =>
+          'AdLib / Sound Blaster (OPL2 stereo — as in game)',
+        SciSoundConfig.adLibMono => 'AdLib (OPL2 mono)',
+        SciSoundConfig.digitalSample => 'Digital sample (Sound Blaster)',
+        SciSoundConfig.mt32Dart => 'MT-32 (Dart port)',
+        SciSoundConfig.mt32Ffi => 'MT-32 (FFI munt)',
+        SciSoundConfig.legacyTandy => 'Legacy — Tandy 3-Voice + Noise',
+        SciSoundConfig.legacyPcSpeaker => 'Legacy — IBM PC Speaker',
+        SciSoundConfig.legacyEnhanced => 'Legacy — Enhanced (PWM)',
+        SciSoundConfig.legacyEnhancedReverb => 'Legacy — Enhanced + Reverb',
+        SciSoundConfig.legacyFm => 'Legacy — FM Presets (OPL2)',
       };
+
+  _RenditionGroup _groupFor(SciSoundConfig config) => switch (config) {
+        SciSoundConfig.adLibStereo ||
+        SciSoundConfig.adLibMono =>
+          _RenditionGroup.adLib,
+        SciSoundConfig.digitalSample => _RenditionGroup.digital,
+        SciSoundConfig.mt32Dart ||
+        SciSoundConfig.mt32Ffi =>
+          _RenditionGroup.mt32,
+        SciSoundConfig.legacyTandy ||
+        SciSoundConfig.legacyPcSpeaker ||
+        SciSoundConfig.legacyEnhanced ||
+        SciSoundConfig.legacyEnhancedReverb ||
+        SciSoundConfig.legacyFm =>
+          _RenditionGroup.legacy,
+      };
+
+  SciMt32Backend _backendFor(SciSoundConfig config) =>
+      config == SciSoundConfig.mt32Ffi
+          ? SciMt32Backend.ffi
+          : SciMt32Backend.dart;
+
+  bool get _isMt32 =>
+      _groupFor(_selectedConfig) == _RenditionGroup.mt32;
+  bool get _isDigital => _selectedConfig == SciSoundConfig.digitalSample;
+
+  /// Kernel AdLib profile rule (`SciKernel._startSlotAudio`): early
+  /// SCI0 volumes use the early profile, everything else late.
+  SciAdlibProfile _adLibProfile(SciVolumeManager vol) =>
+      vol.isEarlySci0 ? SciAdlibProfile.sci0Early : SciAdlibProfile.sci0Late;
+
+  SoundRenderMethod _legacyMethod(SciSoundConfig config) => switch (config) {
+        SciSoundConfig.legacyTandy => SoundRenderMethod.tandy3VoiceNoise,
+        SciSoundConfig.legacyPcSpeaker =>
+          SoundRenderMethod.ibmPcSingleChannel,
+        SciSoundConfig.legacyEnhanced ||
+        SciSoundConfig.legacyEnhancedReverb =>
+          SoundRenderMethod.enhanced,
+        SciSoundConfig.legacyFm => SoundRenderMethod.fmPresets,
+        _ => SoundRenderMethod.tandy3VoiceNoise,
+      };
+
+  SynthesizerConfig _legacyConfig(SciSoundConfig config) =>
+      buildSoundBrowserConfig(
+        method: _legacyMethod(config),
+        enableReverb: config == SciSoundConfig.legacyEnhancedReverb,
+        reverbMix: 0.28,
+        masterVolume: 0.8,
+        fmPresetId: _fmPresetId,
+        fmGain: _fmGain,
+        fmNoiseGain: _fmNoiseGain,
+        fmNoiseSource: _fmNoiseSource,
+        voiceGains: _voiceGains,
+        voicePans: _voicePans,
+      );
+
+  _Mt32Slot _slotFor(SciMt32Backend backend) =>
+      _mt32Slots.putIfAbsent(backend, _Mt32Slot.new);
 
   // ---- cached globals ----
 
@@ -145,9 +257,13 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
     if (_globalsLoaded) return;
     _globalsLoaded = true;
     try {
-      _adLibBank = sciLoadAdlibBank(vol).bank;
-    } catch (_) {
-      _adLibBank = null;
+      _adLibResult = sciLoadAdlibBank(vol);
+    } catch (e) {
+      _adLibResult = SciAdlibLoadResult(
+        bank: null,
+        provenance: SciAdlibBankProvenance.unavailable,
+        reason: '$e',
+      );
     }
     final patchResult = sciLoadMt32Patch(vol);
     _mt32Patch = patchResult.patch;
@@ -179,11 +295,15 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
   }
 
   SciParsedSound? _parsedFor(
-      SciVolumeManager vol, int number, SciSoundConfig config) {
-    final key = (number, config);
+          SciVolumeManager vol, int number, SciSoundConfig config) =>
+      _parsedForGroup(vol, number, _groupFor(config));
+
+  SciParsedSound? _parsedForGroup(
+      SciVolumeManager vol, int number, _RenditionGroup group) {
+    final key = (number, group);
     if (_parseCache.containsKey(key)) return _parseCache[key];
     SciParsedSound? parsed;
-    if (config == SciSoundConfig.legacy) {
+    if (group == _RenditionGroup.legacy) {
       // Legacy plays the AdLib rendition when present, else the MT-32
       // rendition's legacy translation (kernel fallback behavior).
       try {
@@ -198,7 +318,11 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
         }
       }
     } else {
-      final trackType = config == SciSoundConfig.mt32
+      // Digital mirrors the kernel's Sound Blaster routing: the
+      // sample is read from the track parsed with the non-MT-32
+      // (AdLib) rendition — SCI0 splits it from the single stream,
+      // SCI1 carries it as a descriptor of that track.
+      final trackType = group == _RenditionGroup.mt32
           ? Sci1TrackType.mt32
           : Sci1TrackType.adLib;
       try {
@@ -216,15 +340,31 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
   String? _unavailableReason(
       SciVolumeManager vol, int number, SciSoundConfig config) {
     _ensureGlobals(vol);
-    switch (config) {
-      case SciSoundConfig.adLib:
+    switch (_groupFor(config)) {
+      case _RenditionGroup.adLib:
         if (_adLibBank == null) {
-          return 'No AdLib patch bank (patch.003) in this game';
+          return _adLibResult?.reason ??
+              'No AdLib patch bank (patch.003) in this game';
         }
         return _parsedFor(vol, number, config) == null
-            ? (_parseErrors[(number, config)] ?? 'AdLib rendition unavailable')
+            ? (_parseErrors[(number, _RenditionGroup.adLib)] ??
+                'AdLib rendition unavailable')
             : null;
-      case SciSoundConfig.mt32:
+      case _RenditionGroup.digital:
+        final parsed = _parsedFor(vol, number, config);
+        if (parsed == null) {
+          return _parseErrors[(number, _RenditionGroup.digital)] ??
+              'Digital rendition unavailable';
+        }
+        // Kernel Sound Blaster sample rule (`_startSlotAudio`): a
+        // playable sample plays instead of the MIDI rendition.
+        final sample = parsed.track?.sample;
+        if (sample == null) return 'No digital sample in this sound';
+        if (!sample.isPlayable) {
+          return 'Digital sample in this sound is not playable';
+        }
+        return null;
+      case _RenditionGroup.mt32:
         if (_mt32Patch == null) {
           return _mt32PatchReason ?? 'No MT-32 patch in this game';
         }
@@ -232,45 +372,41 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
           return 'MT-32 ROMs not found (set the ROM directory in A/V settings)';
         }
         return _parsedFor(vol, number, config) == null
-            ? (_parseErrors[(number, config)] ?? 'MT-32 rendition unavailable')
+            ? (_parseErrors[(number, _RenditionGroup.mt32)] ??
+                'MT-32 rendition unavailable')
             : null;
-      case SciSoundConfig.legacy:
+      case _RenditionGroup.legacy:
         return _parsedFor(vol, number, config) == null
-            ? (_parseErrors[(number, config)] ?? 'Legacy rendition unavailable')
+            ? (_parseErrors[(number, _RenditionGroup.legacy)] ??
+                'Legacy rendition unavailable')
             : null;
     }
-  }
-
-  SciSoundConfig? _firstAvailableConfig(SciVolumeManager vol, int number) {
-    for (final config in SciSoundConfig.values) {
-      if (_unavailableReason(vol, number, config) == null) return config;
-    }
-    return null;
   }
 
   // ---- MT-32 session ----
 
-  bool _ensureMt32Session() {
-    if (_mt32Session != null && _mt32Driver != null) return true;
+  bool _ensureMt32Session(SciMt32Backend backend) {
+    final slot = _slotFor(backend);
+    if (slot.session != null && slot.driver != null) return true;
     final vol = ref.read(launcherProvider).sciVolumeManager;
     if (vol == null) return false;
     _ensureGlobals(vol);
     final patch = _mt32Patch;
     final roms = _mt32Roms;
     if (patch == null) {
-      _mt32SessionError = _mt32PatchReason ?? 'No MT-32 patch in this game';
-      _showError('MT-32 unavailable: $_mt32SessionError');
+      slot.error = _mt32PatchReason ?? 'No MT-32 patch in this game';
+      _showError('MT-32 unavailable: ${slot.error}');
       return false;
     }
     if (roms == null) {
-      _mt32SessionError =
+      slot.error =
           'MT-32 ROMs not found (set the ROM directory in A/V settings)';
-      _showError('MT-32 unavailable: $_mt32SessionError');
+      _showError('MT-32 unavailable: ${slot.error}');
       return false;
     }
     Mt32SynthSession? session;
     try {
-      session = switch (_mt32Backend()) {
+      session = switch (backend) {
         SciMt32Backend.dart => DartMt32Session.open(
             controlRomPath: roms.controlPath,
             pcmRomPath: roms.pcmPath,
@@ -282,12 +418,12 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
           ),
       };
       final driver = SciMt32Driver(patch: patch, sink: session)..open();
-      _mt32Session = session;
-      _mt32Driver = driver;
-      _mt32SessionError = null;
+      slot.session = session;
+      slot.driver = driver;
+      slot.error = null;
       return true;
     } catch (e) {
-      _mt32SessionError = '$e';
+      slot.error = '$e';
       try {
         session?.dispose();
       } catch (_) {}
@@ -309,10 +445,8 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
     _player.stop();
     setState(() {
       _selectedSoundNumber = number;
-      if (_unavailableReason(vol, number, _selectedConfig) != null) {
-        _selectedConfig =
-            _firstAvailableConfig(vol, number) ?? _selectedConfig;
-      }
+      // The selected config deliberately persists: availability is
+      // per-sound, selection is the user's.
     });
   }
 
@@ -345,27 +479,51 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
     if (parsed == null) return;
     try {
       switch (_selectedConfig) {
-        case SciSoundConfig.adLib:
+        case SciSoundConfig.adLibStereo:
+        case SciSoundConfig.adLibMono:
           final track = parsed.track;
           final bank = _adLibBank;
           if (track == null || bank == null) return;
+          // Mirror the kernel: explicit profile from the volume,
+          // stereo dual-OPL2 for the as-in-game rendition.
           await _player.playPcmSource(
-            SciAdLibPcmSource(track, bank),
+            SciAdLibPcmSource(
+              track,
+              bank,
+              profile: _adLibProfile(vol),
+              stereoDualOpl2:
+                  _selectedConfig == SciSoundConfig.adLibStereo,
+            ),
             totalTicks: track.totalTicks,
           );
-        case SciSoundConfig.mt32:
+        case SciSoundConfig.digitalSample:
+          final sample = parsed.track?.sample;
+          if (sample == null || !sample.isPlayable) return;
+          await _player.playPcmSource(
+            SciDigitalSamplePcmSource(sample),
+            totalTicks: sample.durationTicks,
+          );
+        case SciSoundConfig.mt32Dart:
+        case SciSoundConfig.mt32Ffi:
           final track = parsed.track;
           if (track == null) return;
-          if (!_ensureMt32Session()) {
+          final backend = _backendFor(_selectedConfig);
+          if (!_ensureMt32Session(backend)) {
             if (mounted) setState(() {});
             return;
           }
+          final slot = _slotFor(backend);
           await _player.playPcmSource(
-            SciMt32PcmSource(track, driver: _mt32Driver!, synth: _mt32Session!),
+            SciMt32PcmSource(track, driver: slot.driver!, synth: slot.session!),
             totalTicks: track.totalTicks,
           );
-        case SciSoundConfig.legacy:
-          await _player.play(parsed.sound);
+        case SciSoundConfig.legacyTandy:
+        case SciSoundConfig.legacyPcSpeaker:
+        case SciSoundConfig.legacyEnhanced:
+        case SciSoundConfig.legacyEnhancedReverb:
+        case SciSoundConfig.legacyFm:
+          await _player.play(parsed.sound,
+              config: _legacyConfig(_selectedConfig));
       }
     } catch (e) {
       _showError('Play failed: $e');
@@ -375,6 +533,29 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
 
   // ---- exports ----
 
+  /// Pulls a digital-sample source offline into a WAV at the
+  /// source's own rate and channel count (stereo).
+  Uint8List _renderDigitalWav(SciMidiSample sample) {
+    final source = SciDigitalSamplePcmSource(sample);
+    final totalFrames = source.totalFrames ?? 0;
+    final samples = Int16List(totalFrames * source.channels);
+    var done = 0;
+    while (done < totalFrames) {
+      final chunk = totalFrames - done > 4096 ? 4096 : totalFrames - done;
+      final written = source.renderInto(
+        Int16List.sublistView(samples, done * source.channels),
+        chunk,
+      );
+      if (written <= 0) break;
+      done += written;
+    }
+    return WavEncoder.encode(
+      samples: samples,
+      sampleRate: source.sampleRate,
+      numChannels: source.channels,
+    );
+  }
+
   Future<void> _exportWav() async {
     final vol = ref.read(launcherProvider).sciVolumeManager;
     if (vol == null) return;
@@ -383,24 +564,40 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
     try {
       final Uint8List wavBytes;
       switch (_selectedConfig) {
-        case SciSoundConfig.adLib:
+        case SciSoundConfig.adLibStereo:
+        case SciSoundConfig.adLibMono:
           final track = parsed.track;
           final bank = _adLibBank;
           if (track == null || bank == null) return;
-          wavBytes = sciAdLibRenderToWav(sciAdLibRenderTrack(track, bank));
-        case SciSoundConfig.mt32:
+          wavBytes = sciAdLibRenderToWav(sciAdLibRenderTrack(
+            track,
+            bank,
+            stereo: _selectedConfig == SciSoundConfig.adLibStereo,
+            profile: _adLibProfile(vol),
+          ));
+        case SciSoundConfig.digitalSample:
+          final sample = parsed.track?.sample;
+          if (sample == null || !sample.isPlayable) return;
+          wavBytes = _renderDigitalWav(sample);
+        case SciSoundConfig.mt32Dart:
+        case SciSoundConfig.mt32Ffi:
           final track = parsed.track;
           final patch = _mt32Patch;
           if (track == null || patch == null) return;
-          if (!_ensureMt32Session()) {
+          final backend = _backendFor(_selectedConfig);
+          if (!_ensureMt32Session(backend)) {
             if (mounted) setState(() {});
             return;
           }
-          wavBytes =
-              sciMt32RenderToWav(sciMt32RenderTrack(track, patch, _mt32Session!));
-        case SciSoundConfig.legacy:
-          wavBytes =
-              PcmSynthesizer(const SynthesizerConfig()).renderWav(parsed.sound);
+          wavBytes = sciMt32RenderToWav(
+              sciMt32RenderTrack(track, patch, _slotFor(backend).session!));
+        case SciSoundConfig.legacyTandy:
+        case SciSoundConfig.legacyPcSpeaker:
+        case SciSoundConfig.legacyEnhanced:
+        case SciSoundConfig.legacyEnhancedReverb:
+        case SciSoundConfig.legacyFm:
+          wavBytes = PcmSynthesizer(_legacyConfig(_selectedConfig))
+              .renderWav(parsed.sound);
       }
       final fileName =
           'sci_sound_${_selectedSoundNumber.toString().padLeft(3, '0')}_${_selectedConfig.name}.wav';
@@ -567,11 +764,27 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
     _ensureGlobals(vol);
     final parsed = _parsedFor(vol, _selectedSoundNumber, _selectedConfig);
     final track = parsed?.track;
+    final sample = _isDigital ? track?.sample : null;
     final reasons = {
       for (final c in SciSoundConfig.values)
         c: _unavailableReason(vol, _selectedSoundNumber, c),
     };
     final selectedReason = reasons[_selectedConfig];
+    final selectedMt32Error = _isMt32
+        ? _slotFor(_backendFor(_selectedConfig)).error
+        : null;
+    const configGroups = <(String, List<SciSoundConfig>)>[
+      ('FM', [SciSoundConfig.adLibStereo, SciSoundConfig.adLibMono]),
+      ('SAMPLE', [SciSoundConfig.digitalSample]),
+      ('MT-32', [SciSoundConfig.mt32Dart, SciSoundConfig.mt32Ffi]),
+      ('LEGACY SYNTH', [
+        SciSoundConfig.legacyTandy,
+        SciSoundConfig.legacyPcSpeaker,
+        SciSoundConfig.legacyEnhanced,
+        SciSoundConfig.legacyEnhancedReverb,
+        SciSoundConfig.legacyFm,
+      ]),
+    ];
 
     return Row(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -587,24 +800,18 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
                 children: [
                   _sectionTitle('RENDER CONFIGURATION'),
                   const SizedBox(height: 8),
-                  for (final config in SciSoundConfig.values)
-                    _configOption(config, reasons[config] == null),
-                  const SizedBox(height: 4),
-                  for (final config in SciSoundConfig.values)
-                    if (reasons[config] != null)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 2),
-                        child: Text(
-                          '${_configLabel(config)}: ${reasons[config]}',
-                          style: const TextStyle(
-                              fontSize: 11, color: AgiTheme.egaRed),
-                        ),
-                      ),
-                  if (_selectedConfig == SciSoundConfig.mt32 &&
-                      _mt32SessionError != null) ...[
+                  for (final (groupTitle, configs) in configGroups) ...[
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8, bottom: 4),
+                      child: _sectionTitle(groupTitle),
+                    ),
+                    for (final config in configs)
+                      _configOption(config, reasons[config]),
+                  ],
+                  if (selectedMt32Error != null) ...[
                     const SizedBox(height: 4),
                     Text(
-                      _mt32SessionError!,
+                      selectedMt32Error,
                       style: const TextStyle(
                           fontSize: 11, color: AgiTheme.egaRed),
                     ),
@@ -612,7 +819,9 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
                   const SizedBox(height: 20),
                   _sectionTitle('TRACK INFO'),
                   const SizedBox(height: 8),
-                  if (track != null)
+                  if (sample != null)
+                    _sampleInfo(sample)
+                  else if (track != null)
                     _trackInfo(track)
                   else
                     const Text(
@@ -658,7 +867,8 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
                   ),
                   const SizedBox(height: 8),
                   OutlinedButton.icon(
-                    onPressed: track != null ? _exportMidi : null,
+                    onPressed:
+                        track != null && !_isDigital ? _exportMidi : null,
                     icon: const Icon(Icons.file_download_outlined),
                     label: const Text('EXPORT MIDI'),
                   ),
@@ -673,9 +883,19 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
             child: Center(
               child: Padding(
                 padding: const EdgeInsets.all(24),
-                child: track != null
+                child: sample != null && sample.isPlayable
                     ? Text(
-                        'SOUND $_selectedSoundNumber\n${_configLabel(_selectedConfig)}\n${track.totalTicks} ticks',
+                        'SOUND $_selectedSoundNumber\n${_configLabel(_selectedConfig)}\n${sample.durationTicks} ticks',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          color: AgiTheme.egaWhite,
+                          fontSize: 18,
+                          height: 1.6,
+                        ),
+                      )
+                    : track != null && !_isDigital
+                        ? Text(
+                            'SOUND $_selectedSoundNumber\n${_configLabel(_selectedConfig)}\n${track.totalTicks} ticks',
                         textAlign: TextAlign.center,
                         style: const TextStyle(
                           color: AgiTheme.egaWhite,
@@ -708,43 +928,76 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
         ),
       );
 
-  Widget _configOption(SciSoundConfig config, bool enabled) {
+  Widget _configOption(SciSoundConfig config, String? unavailableReason) {
     final selected = config == _selectedConfig;
-    final color = !enabled
+    final unavailable = unavailableReason != null;
+    final color = unavailable
         ? AgiTheme.egaMuted
         : selected
             ? AgiTheme.egaCyan
             : AgiTheme.egaWhite;
-    return InkWell(
-      onTap: enabled ? () => _selectConfig(config) : null,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
-        decoration: BoxDecoration(
-          color: selected ? const Color(0xFF003344) : Colors.transparent,
-          borderRadius: BorderRadius.circular(4),
-          border: Border.all(
-            color: selected ? AgiTheme.egaCyan : AgiTheme.egaBorder,
-          ),
-        ),
-        child: Row(
-          children: [
-            Icon(
-              selected
-                  ? Icons.radio_button_checked
-                  : Icons.radio_button_unchecked,
-              size: 18,
-              color: color,
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                _configLabel(config),
-                style: TextStyle(fontSize: 13, color: color),
+    // Always tappable: unavailable options stay selectable (muted,
+    // with their reason directly underneath) so the user can inspect
+    // them; Play/Export gate on the selected config's reason instead.
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        InkWell(
+          onTap: () => _selectConfig(config),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+            decoration: BoxDecoration(
+              color: selected ? const Color(0xFF003344) : Colors.transparent,
+              borderRadius: BorderRadius.circular(4),
+              border: Border.all(
+                color: selected ? AgiTheme.egaCyan : AgiTheme.egaBorder,
               ),
             ),
-          ],
+            child: Row(
+              children: [
+                Icon(
+                  selected
+                      ? Icons.radio_button_checked
+                      : Icons.radio_button_unchecked,
+                  size: 18,
+                  color: color,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _configLabel(config),
+                    style: TextStyle(fontSize: 13, color: color),
+                  ),
+                ),
+              ],
+            ),
+          ),
         ),
-      ),
+        if (unavailable)
+          Padding(
+            padding: const EdgeInsets.only(left: 34, top: 2, bottom: 4),
+            child: Text(
+              unavailableReason,
+              style: const TextStyle(fontSize: 11, color: AgiTheme.egaRed),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _sampleInfo(SciMidiSample sample) {
+    final seconds =
+        sample.isPlayable ? (sample.durationTicks / 60).toStringAsFixed(1) : '0.0';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _trackInfoRow('Sample rate', '${sample.sampleRate ?? 0} Hz'),
+        _trackInfoRow('Sample length', '${sample.sampleLength ?? 0}'),
+        _trackInfoRow('PCM bytes', '${sample.pcmBytes.length}'),
+        _trackInfoRow('Playable bytes', '${sample.playableLength}'),
+        _trackInfoRow('Duration', '$seconds s'),
+        _trackInfoRow('Playable', sample.isPlayable ? 'yes' : 'no'),
+      ],
     );
   }
 

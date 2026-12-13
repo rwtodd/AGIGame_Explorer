@@ -34,27 +34,54 @@ Uint8List mt32Sound() {
       .toBytes();
 }
 
-/// Hand-built RESOURCE.MAP/RESOURCE.000 with a single sound resource
-/// (number 1), copied from
+/// Hand-built RESOURCE.MAP/RESOURCE.000 with sound resources numbered
+/// 1..n in order, based on the fixture copied from
 /// test/sci/sci_mt32_kernel_streaming_test.dart.
-Directory makeVolumeDir(Uint8List soundBytes) {
+Directory makeVolumeDirForSounds(List<Uint8List> sounds) {
   final dir = Directory.systemTemp.createTempSync('sci_sound_browser_test_');
-  final mapData = Uint8List(12);
+  final mapData = Uint8List(sounds.length * 6 + 6);
   final mbd = ByteData.sublistView(mapData);
-  mbd.setUint16(0, (SciResourceType.sound.typeCode << 11) | 1, Endian.little);
-  mbd.setUint32(2, 0, Endian.little);
-  mbd.setUint32(8, 0xFFFFFFFF, Endian.little);
+  var volOffset = 0;
+  for (var i = 0; i < sounds.length; i++) {
+    mbd.setUint16(
+        i * 6, (SciResourceType.sound.typeCode << 11) | (i + 1), Endian.little);
+    mbd.setUint32(i * 6 + 2, volOffset, Endian.little);
+    volOffset += 8 + sounds[i].length;
+  }
+  mbd.setUint32(sounds.length * 6 + 2, 0xFFFFFFFF, Endian.little);
   File('${dir.path}/RESOURCE.MAP').writeAsBytesSync(mapData);
-  final volData = Uint8List(8 + soundBytes.length);
+  final volData = Uint8List(volOffset);
   final vbd = ByteData.sublistView(volData);
-  vbd.setUint16(0, (SciResourceType.sound.typeCode << 11) | 1, Endian.little);
-  vbd.setUint16(2, soundBytes.length + 4, Endian.little);
-  vbd.setUint16(4, soundBytes.length, Endian.little);
-  vbd.setUint16(6, 0, Endian.little);
-  volData.setRange(8, 8 + soundBytes.length, soundBytes);
+  var at = 0;
+  for (var i = 0; i < sounds.length; i++) {
+    final soundBytes = sounds[i];
+    vbd.setUint16(
+        at, (SciResourceType.sound.typeCode << 11) | (i + 1), Endian.little);
+    vbd.setUint16(at + 2, soundBytes.length + 4, Endian.little);
+    vbd.setUint16(at + 4, soundBytes.length, Endian.little);
+    vbd.setUint16(at + 6, 0, Endian.little);
+    volData.setRange(at + 8, at + 8 + soundBytes.length, soundBytes);
+    at += 8 + soundBytes.length;
+  }
   File('${dir.path}/RESOURCE.000').writeAsBytesSync(volData);
   return dir;
 }
+
+Directory makeVolumeDir(Uint8List soundBytes) =>
+    makeVolumeDirForSounds([soundBytes]);
+
+const _configLabels = [
+  'AdLib / Sound Blaster (OPL2 stereo — as in game)',
+  'AdLib (OPL2 mono)',
+  'Digital sample (Sound Blaster)',
+  'MT-32 (Dart port)',
+  'MT-32 (FFI munt)',
+  'Legacy — Tandy 3-Voice + Noise',
+  'Legacy — IBM PC Speaker',
+  'Legacy — Enhanced (PWM)',
+  'Legacy — Enhanced + Reverb',
+  'Legacy — FM Presets (OPL2)',
+];
 
 void main() {
   late Directory dir;
@@ -82,6 +109,46 @@ void main() {
     if (dir.existsSync()) dir.deleteSync(recursive: true);
   });
 
+  Future<void> pumpBrowser(WidgetTester tester, {int? initial}) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() => tester.view.resetPhysicalSize());
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          theme: AgiTheme.darkTheme,
+          home: SciSoundBrowserScreen(
+            initialSoundNumber: initial,
+            soundPlayer: player,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> tapConfig(WidgetTester tester, String label) async {
+    final finder = find.text(label);
+    await tester.ensureVisible(finder);
+    await tester.pumpAndSettle();
+    await tester.tap(finder);
+    await tester.pumpAndSettle();
+  }
+
+  IconData radioIconFor(WidgetTester tester, String label) {
+    final inkWell = find.ancestor(
+      of: find.text(label, skipOffstage: false),
+      matching: find.byType(InkWell, skipOffstage: false),
+    );
+    return tester
+        .widget<Icon>(find.descendant(
+          of: inkWell,
+          matching: find.byType(Icon, skipOffstage: false),
+        ))
+        .icon!;
+  }
+
   testWidgets('SciSoundBrowserScreen renders selector, configs, info, exports',
       (tester) async {
     tester.view.physicalSize = const Size(1280, 900);
@@ -107,18 +174,97 @@ void main() {
     // Sound selector shows the (only) sound number.
     expect(find.text('SOUND 1'), findsOneWidget);
 
-    // All three configuration labels render.
-    expect(find.text('AdLib / Sound Blaster (OPL2)'), findsOneWidget);
-    expect(find.textContaining(RegExp(r'^MT-32 \((DART|FFI)\)$')), findsOneWidget);
-    expect(find.text('Legacy (tone synth)'), findsOneWidget);
+    // All ten configuration labels render (skipOffstage: the config
+    // list lives in a scroll view taller than the test viewport).
+    for (final label in _configLabels) {
+      expect(find.text(label, skipOffstage: false), findsOneWidget,
+          reason: label);
+    }
+    // Group subheadings render too.
+    for (final group in ['FM', 'SAMPLE', 'MT-32', 'LEGACY SYNTH']) {
+      expect(find.text(group, skipOffstage: false), findsOneWidget,
+          reason: group);
+    }
 
     // Track info shows the tick count (end of track at tick 70).
-    expect(find.text('Total ticks'), findsOneWidget);
-    expect(find.text('70'), findsOneWidget);
+    // Below the fold now; skipOffstage false keeps this a render check.
+    expect(find.text('Total ticks', skipOffstage: false), findsOneWidget);
+    expect(find.text('70', skipOffstage: false), findsOneWidget);
 
     // Export buttons exist.
-    expect(find.text('EXPORT WAV'), findsOneWidget);
-    expect(find.text('EXPORT MIDI'), findsOneWidget);
+    expect(find.text('EXPORT WAV', skipOffstage: false), findsOneWidget);
+    expect(find.text('EXPORT MIDI', skipOffstage: false), findsOneWidget);
+  });
+
+  testWidgets('unavailable AdLib config stays selectable with real reason',
+      (tester) async {
+    await pumpBrowser(tester, initial: 1);
+    expect(tester.takeException(), isNull);
+
+    // Default selection is AdLib stereo even though it is unavailable
+    // in the synthetic volume (no patch.003 / ADL.DRV).
+    const stereoLabel = 'AdLib / Sound Blaster (OPL2 stereo — as in game)';
+    expect(radioIconFor(tester, stereoLabel), Icons.radio_button_checked);
+
+    // Move selection away, then back: the unavailable option must
+    // still accept the tap (selection never auto-switches away).
+    await tapConfig(tester, 'Legacy — Tandy 3-Voice + Noise');
+    expect(radioIconFor(tester, stereoLabel),
+        Icons.radio_button_unchecked);
+
+    await tapConfig(tester, stereoLabel);
+    expect(radioIconFor(tester, stereoLabel), Icons.radio_button_checked);
+
+    // The loader's real reason shows under both AdLib options (never
+    // doubles as a playback attempt: nothing was played).
+    expect(
+      find.textContaining('Missing patch resource 3', skipOffstage: false),
+      findsWidgets,
+    );
+    expect(find.textContaining('Missing patch resource 3'), findsWidgets);
+
+    // Play and Export WAV stay disabled for the unavailable config.
+    final play = tester.widget<ElevatedButton>(
+        find.widgetWithText(ElevatedButton, 'Play', skipOffstage: false));
+    expect(play.onPressed, isNull);
+    final wav = tester.widget<ElevatedButton>(find.widgetWithText(
+        ElevatedButton, 'EXPORT WAV',
+        skipOffstage: false));
+    expect(wav.onPressed, isNull);
+  });
+
+  testWidgets('config selection persists across sound change',
+      (tester) async {
+    final dir2 = makeVolumeDirForSounds([mt32Sound(), mt32Sound()]);
+    final vol2 = SciVolumeManager.fromDirectory(dir2.path);
+    addTearDown(() {
+      try {
+        vol2.close();
+      } catch (_) {}
+      if (dir2.existsSync()) dir2.deleteSync(recursive: true);
+    });
+    final notifier = container.read(launcherProvider.notifier);
+    notifier.state = notifier.state.copyWith(sciVolumeManager: vol2);
+
+    await pumpBrowser(tester, initial: 1);
+    expect(tester.takeException(), isNull);
+    expect(find.text('SOUND 1'), findsOneWidget);
+
+    await tapConfig(tester, 'MT-32 (Dart port)');
+    expect(radioIconFor(tester, 'MT-32 (Dart port)'),
+        Icons.radio_button_checked);
+
+    // Next-sound button: selection must not auto-switch.
+    await tester.tap(find.byIcon(Icons.chevron_right));
+    await tester.pumpAndSettle();
+
+    expect(find.text('SOUND 2'), findsOneWidget);
+    expect(radioIconFor(tester, 'MT-32 (Dart port)'),
+        Icons.radio_button_checked);
+    expect(
+        radioIconFor(tester,
+            'AdLib / Sound Blaster (OPL2 stereo — as in game)'),
+        Icons.radio_button_unchecked);
   });
 
   testWidgets('SciSoundBrowserScreen shows empty message without a game',
