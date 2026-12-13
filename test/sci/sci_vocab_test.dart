@@ -86,6 +86,43 @@ void main() {
       expect(vocab.getWordGroupText(42), 'look');
     });
 
+    test('enumeration: groupIds, wordsInGroup, allWordTexts', () {
+      final bytes = Uint8List.fromList([
+        ...List.filled(255 * 2, 0),
+        // "look" (prefix 0), class 0x080, group 42
+        0, ...'look'.codeUnits, 0, ...tail(0x080, 42),
+        // "lock" reuses prefix "lo", class 0x002, group 43
+        2, ...'ck'.codeUnits, 0, ...tail(0x002, 43),
+        // "examine" shares group 42 with "look"
+        0, ...'examine'.codeUnits, 0, ...tail(0x080, 42),
+      ]);
+      final vocab = SciVocab()..loadVocab900(bytes);
+
+      expect(vocab.groupIds, [42, 43]);
+      // Shared-group synonyms are both listed, in load order.
+      expect(vocab.wordsInGroup(42).map((w) => w.text), ['look', 'examine']);
+      expect(vocab.wordsInGroup(43).map((w) => w.text), ['lock']);
+      expect(vocab.wordsInGroup(43).single.wordClass, 0x002);
+      // Unknown group -> empty.
+      expect(vocab.wordsInGroup(999), isEmpty);
+
+      // The returned list is a copy: mutating it must not leak back.
+      expect(
+        () => vocab.wordsInGroup(42).add(
+              const SciVocabWord(text: 'x', wordClass: 0, group: 42),
+            ),
+        throwsUnsupportedError,
+      );
+      expect(vocab.wordsInGroup(42), hasLength(2));
+
+      // Synonym resolution matches getWordGroupText.
+      vocab.setSynonym(999, 42);
+      expect(vocab.wordsInGroup(999).map((w) => w.text),
+          ['look', 'examine']);
+
+      expect(vocab.allWordTexts, ['examine', 'lock', 'look']);
+    });
+
     test('loads VOCAB.900 from Quest for Glory 2 and resolves words', () {
       final qfg2Dir = Directory('reference_games/quest-for-glory-2');
       if (!qfg2Dir.existsSync()) {

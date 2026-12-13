@@ -21,6 +21,7 @@ import 'package:flutter_agigame/sci/engine/sci_seg_manager.dart';
 import 'package:flutter_agigame/sci/engine/sci_selectors.dart';
 import 'package:flutter_agigame/sci/engine/sci_midi_track.dart';
 import 'package:flutter_agigame/sci/engine/sci_sound.dart';
+import 'package:flutter_agigame/sci/engine/sci_text.dart';
 import 'package:flutter_agigame/sci/engine/sci_types.dart';
 import 'package:flutter_agigame/sci/engine/sci_vm.dart';
 import 'package:flutter_agigame/sci/loader/resource_type.dart';
@@ -2516,17 +2517,7 @@ class SciKernel {
     if (volumeManager == null) return '';
     try {
       final bytes = volumeManager!.getResource(SciResourceType.text, resId);
-      var currentIndex = 0;
-      var start = 0;
-      for (var i = 0; i < bytes.length; i++) {
-        if (bytes[i] == 0) {
-          if (currentIndex == index) {
-            return String.fromCharCodes(bytes.sublist(start, i));
-          }
-          currentIndex++;
-          start = i + 1;
-        }
-      }
+      return sciTextStringAt(bytes, index);
     } catch (_) {}
     return '';
   }

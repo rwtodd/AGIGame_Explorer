@@ -13,6 +13,8 @@ import 'package:flutter_agigame/ui/screens/browsers/objects_browser_screen.dart'
 import 'package:flutter_agigame/ui/screens/browsers/pic_browser_screen.dart';
 import 'package:flutter_agigame/ui/screens/browsers/sci_script_browser_screen.dart';
 import 'package:flutter_agigame/ui/screens/browsers/sci_sound_browser_screen.dart';
+import 'package:flutter_agigame/ui/screens/browsers/sci_text_browser_screen.dart';
+import 'package:flutter_agigame/ui/screens/browsers/sci_vocab_browser_screen.dart';
 import 'package:flutter_agigame/ui/screens/browsers/sound_browser_screen.dart';
 import 'package:flutter_agigame/ui/screens/browsers/view_browser_screen.dart';
 import 'package:flutter_agigame/ui/screens/browsers/words_browser_screen.dart';
@@ -619,6 +621,13 @@ class _LauncherScreenState extends ConsumerState<LauncherScreen> {
                             (info.resourceCounts['TEXT Messages'] ?? 0).toString(),
                             Icons.message,
                             AgiTheme.egaWhite,
+                            onTap: () {
+                              Navigator.of(context).push(
+                                MaterialPageRoute(
+                                  builder: (_) => const SciTextBrowserScreen(),
+                                ),
+                              );
+                            },
                           ),
                           _buildMetricTile(
                             'SOUND Tracks',
@@ -638,6 +647,13 @@ class _LauncherScreenState extends ConsumerState<LauncherScreen> {
                             (info.resourceCounts['VOCAB Dictionary'] ?? 0).toString(),
                             Icons.menu_book,
                             AgiTheme.egaCyan,
+                            onTap: () {
+                              Navigator.of(context).push(
+                                MaterialPageRoute(
+                                  builder: (_) => const SciVocabBrowserScreen(),
+                                ),
+                              );
+                            },
                           ),
                           _buildMetricTile(
                             'FONT Typography',

@@ -45,6 +45,21 @@ class SciVocab {
   int get wordCount => _wordsByText.length;
   int get groupCount => _wordsByGroup.length;
 
+  /// Sorted ids of all groups that have at least one word.
+  List<int> get groupIds => _wordsByGroup.keys.toList()..sort();
+
+  /// Sorted distinct word texts in the vocabulary.
+  Iterable<String> get allWordTexts => _wordsByText.keys.toList()..sort();
+
+  /// Words in [group], resolving synonyms the same way
+  /// [getWordGroupText] does. Returns an unmodifiable copy, empty
+  /// when the (resolved) group has no words.
+  List<SciVocabWord> wordsInGroup(int group) {
+    final words = _wordsByGroup[resolveGroup(group)];
+    if (words == null) return const [];
+    return List.unmodifiable(words);
+  }
+
   /// Loads and parses the `VOCAB.000` binary resource bytes.
   void loadVocab000(Uint8List bytes) {
     _wordsByText.clear();
