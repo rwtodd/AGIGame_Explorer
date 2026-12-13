@@ -84,6 +84,11 @@ final class SciIndexedRoom {
   final int? south;
   final int? west;
 
+  /// Room script numbers passed as a constant first argument to a
+  /// `newRoom` send in this room's script, filtered to indexed room
+  /// scripts, sorted and deduped, excluding this room itself.
+  final List<int> newRoomTargets;
+
   const SciIndexedRoom({
     required this.name,
     required this.scriptNumber,
@@ -96,6 +101,7 @@ final class SciIndexedRoom {
     this.east,
     this.south,
     this.west,
+    this.newRoomTargets = const [],
   });
 }
 
@@ -261,6 +267,9 @@ Future<SciCodeIndex> buildSciCodeIndex(
   final referencesBySelector = <String, List<SciSelectorReference>>{};
   final seenRefs = <String>{};
   final instantiated = <int, int>{}; // scriptNumber -> segmentId
+  // Raw constant first arguments of `newRoom` sends, per source script.
+  // Filtered to indexed room script numbers once rooms are known.
+  final rawNewRoomTargetsByScript = <int, Set<int>>{};
 
   var scriptsParsed = 0;
   var scriptsFailed = 0;
@@ -301,12 +310,34 @@ Future<SciCodeIndex> buildSciCodeIndex(
           // Pending pushi-selector candidates awaiting a send-family
           // instruction; each entry has a remaining window of
           // instruction lines before it expires uncounted.
-          final pending = <({String name, int address, String label, int ttl})>[];
+          final pending =
+              <
+                ({
+                  String name,
+                  int address,
+                  String label,
+                  int ttl,
+                  int pushIndex,
+                })
+              >[];
+          // Stack pushes since the last label/send, in push order;
+          // null where the pushed value is not a known constant.
+          // Observed SCI send layout (PQ2 script 1 at 0x031a):
+          // `pushi #newRoom; push1; push2; lag 2; send 6` — the send
+          // frame is pushed selector first, then argc (here push1),
+          // then the argument(s) (here push2 = room 2); the receiver
+          // is loaded into the accumulator, not pushed. So for a
+          // pending `newRoom` at pushIndex i, pushWindow[i+1] is the
+          // argc and pushWindow[i+2] is the first argument.
+          final pushWindow = <int?>[];
+          int? accConstant;
           for (final line in lines) {
             if (line.isLabel) {
               final cleaned = _cleanContextLabel(line.label ?? '');
               if (cleaned != null) contextLabel = cleaned;
               pending.clear();
+              pushWindow.clear();
+              accConstant = null;
               continue;
             }
             final instr = line.instruction;
@@ -315,6 +346,22 @@ Future<SciCodeIndex> buildSciCodeIndex(
                 instr.opcode == 0x2A ||
                 instr.opcode == 0x2B) {
               for (final p in pending) {
+                if (p.name == 'newRoom') {
+                  final i = p.pushIndex;
+                  if (i + 2 < pushWindow.length) {
+                    final argc = pushWindow[i + 1];
+                    final arg = pushWindow[i + 2];
+                    if (argc != null &&
+                        argc >= 1 &&
+                        argc <= 16 &&
+                        arg != null &&
+                        arg >= 0) {
+                      rawNewRoomTargetsByScript
+                          .putIfAbsent(n, () => <int>{})
+                          .add(arg);
+                    }
+                  }
+                }
                 final key = '${p.name}|$n|${p.address}';
                 if (!seenRefs.add(key)) continue;
                 referencesBySelector
@@ -329,17 +376,50 @@ Future<SciCodeIndex> buildSciCodeIndex(
                     );
               }
               pending.clear();
+              pushWindow.clear();
+              accConstant = null;
               continue;
             }
             if (instr.opcode == 0x1C && instr.operands.isNotEmpty) {
-              final selectorName =
-                  selectors.getSelectorName(instr.operands[0]);
+              // Record every pushi value regardless of selector
+              // resolution: at use time a pushi in argument position
+              // is a numeric constant even if its value coincides
+              // with a selector id.
+              pushWindow.add(instr.operands[0]);
+              final selectorName = selectors.getSelectorName(instr.operands[0]);
               if (!selectorName.startsWith('sel_')) {
-                pending.add(
-                  (name: selectorName, address: line.address, label: contextLabel, ttl: 8),
-                );
+                pending.add((
+                  name: selectorName,
+                  address: line.address,
+                  label: contextLabel,
+                  ttl: 8,
+                  pushIndex: pushWindow.length - 1,
+                ));
               }
               continue;
+            }
+            // Small-immediate pushes are cleanly modeled as distinct
+            // opcodes with implied values and no operands.
+            if (instr.opcode == 0x3B) {
+              pushWindow.add(0);
+            } else if (instr.opcode == 0x3C) {
+              pushWindow.add(1);
+            } else if (instr.opcode == 0x3D) {
+              pushWindow.add(2);
+            } else if (instr.opcode == 0x1B) {
+              // push: pushes the accumulator (`ldi N; push` = N).
+              pushWindow.add(accConstant);
+            } else if (instr.opcode == 0x1E) {
+              // dup: duplicates the stack top, value unknown here.
+              pushWindow.add(null);
+            } else if (instr.opcode == 0x1A && instr.operands.isNotEmpty) {
+              // ldi: accumulator becomes a known constant.
+              accConstant = instr.operands[0];
+            } else if (instr.opcode == 0x24) {
+              pushWindow.clear();
+              accConstant = null;
+            } else {
+              accConstant = null;
             }
             // Any other instruction ages pending candidates.
             for (var i = pending.length - 1; i >= 0; i--) {
@@ -347,7 +427,13 @@ Future<SciCodeIndex> buildSciCodeIndex(
               if (p.ttl <= 1) {
                 pending.removeAt(i);
               } else {
-                pending[i] = (name: p.name, address: p.address, label: p.label, ttl: p.ttl - 1);
+                pending[i] = (
+                  name: p.name,
+                  address: p.address,
+                  label: p.label,
+                  ttl: p.ttl - 1,
+                  pushIndex: p.pushIndex,
+                );
               }
             }
           }
@@ -511,6 +597,24 @@ Future<SciCodeIndex> buildSciCodeIndex(
     return value;
   }
 
+  final roomScriptNumbers = <int>{
+    for (final indexed in objects)
+      if (!indexed.isClass &&
+          indexed.className != null &&
+          roomClassNames.contains(indexed.className))
+        indexed.scriptNumber,
+  };
+  List<int> newRoomTargetsFor(int scriptNumber) {
+    final raw = rawNewRoomTargetsByScript[scriptNumber];
+    if (raw == null) return const [];
+    final targets =
+        raw
+            .where((t) => t != scriptNumber && roomScriptNumbers.contains(t))
+            .toList()
+          ..sort();
+    return List<int>.unmodifiable(targets);
+  }
+
   final rooms = <SciIndexedRoom>[];
   for (final indexed in objects) {
     if (indexed.isClass) continue;
@@ -531,6 +635,7 @@ Future<SciCodeIndex> buildSciCodeIndex(
         east: roomProp(obj, 'east', zeroIsNull: true),
         south: roomProp(obj, 'south', zeroIsNull: true),
         west: roomProp(obj, 'west', zeroIsNull: true),
+        newRoomTargets: newRoomTargetsFor(indexed.scriptNumber),
       ),
     );
   }
@@ -544,11 +649,11 @@ Future<SciCodeIndex> buildSciCodeIndex(
   SciVocab? parserVocab;
   try {
     if (vol.hasResource(SciResourceType.vocab, 0)) {
-      parserVocab =
-          SciVocab()..loadVocab000(vol.getResource(SciResourceType.vocab, 0));
+      parserVocab = SciVocab()
+        ..loadVocab000(vol.getResource(SciResourceType.vocab, 0));
     } else if (vol.hasResource(SciResourceType.vocab, 900)) {
-      final vocab =
-          SciVocab()..loadVocab900(vol.getResource(SciResourceType.vocab, 900));
+      final vocab = SciVocab()
+        ..loadVocab900(vol.getResource(SciResourceType.vocab, 900));
       if (!vocab.isEmpty) parserVocab = vocab;
     }
   } catch (_) {
@@ -562,7 +667,9 @@ Future<SciCodeIndex> buildSciCodeIndex(
           script.saidSpecs.values,
           parserVocab,
         );
-        if (phrases.isNotEmpty) saidPhrasesByScript[script.scriptNumber] = phrases;
+        if (phrases.isNotEmpty) {
+          saidPhrasesByScript[script.scriptNumber] = phrases;
+        }
       } catch (_) {}
     }
   }

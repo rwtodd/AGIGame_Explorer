@@ -24,15 +24,22 @@ const double sciRoomGapY = 24;
 /// First indexed room per script number, in input order.
 List<SciIndexedRoom> _uniqueRoomsByScript(List<SciIndexedRoom> rooms) {
   final seen = <int>{};
-  return [for (final r in rooms) if (seen.add(r.scriptNumber)) r];
+  return [
+    for (final r in rooms)
+      if (seen.add(r.scriptNumber)) r,
+  ];
 }
 
 /// Computes grid positions (script number -> (x, y)) for [rooms].
 ///
 /// BFS from the lowest room script number following exits
 /// (east +1,0; west -1,0; south 0,+1; north 0,-1); on collision the
-/// target nudges +x until free. Rooms unreachable via exits are
-/// appended left-to-right in rows below the placed bounds.
+/// target nudges +x until free. Static exits are traversed first for
+/// each room (compass placement for that specific edge), then
+/// `newRoom` targets, each placed at the next free cell scanning
+/// east then south from the source room's cell. Rooms unreachable
+/// via either edge kind are appended left-to-right in rows below
+/// the placed bounds.
 /// Deterministic for a given input order.
 Map<int, (int, int)> computeSciRoomLayout(List<SciIndexedRoom> rooms) {
   final unique = _uniqueRoomsByScript(rooms);
@@ -69,6 +76,25 @@ Map<int, (int, int)> computeSciRoomLayout(List<SciIndexedRoom> rooms) {
       if (target == null || !byScript.containsKey(target)) continue;
       if (positions.containsKey(target)) continue;
       place(target, (x + dx, y + dy));
+      queue.add(target);
+    }
+    for (final target in room.newRoomTargets) {
+      if (!byScript.containsKey(target)) continue;
+      if (positions.containsKey(target)) continue;
+      var d = 1;
+      while (true) {
+        if (!occupied.contains((x + d, y))) {
+          positions[target] = (x + d, y);
+          occupied.add((x + d, y));
+          break;
+        }
+        if (!occupied.contains((x, y + d))) {
+          positions[target] = (x, y + d);
+          occupied.add((x, y + d));
+          break;
+        }
+        d++;
+      }
       queue.add(target);
     }
   }
@@ -161,12 +187,7 @@ class _RoomMapPainter extends CustomPainter {
     final directed = <(int, int)>[];
     final directedSet = <(int, int)>{};
     for (final room in unique) {
-      for (final target in [
-        room.north,
-        room.east,
-        room.south,
-        room.west,
-      ]) {
+      for (final target in [room.north, room.east, room.south, room.west]) {
         if (target == null || target == room.scriptNumber) continue;
         if (!byScript.containsKey(target)) continue;
         if (directedSet.add((room.scriptNumber, target))) {
@@ -210,22 +231,63 @@ class _RoomMapPainter extends CustomPainter {
       }
     }
 
+    // newRoom-only edges, dimmer than declared static exits.
+    final newRoomDirectedSet = <(int, int)>{};
+    for (final room in unique) {
+      for (final target in room.newRoomTargets) {
+        if (target == room.scriptNumber) continue;
+        if (!byScript.containsKey(target)) continue;
+        newRoomDirectedSet.add((room.scriptNumber, target));
+      }
+    }
+    final dimEdgePaint = Paint()
+      ..color = AgiTheme.egaMuted.withValues(alpha: 0.35)
+      ..strokeWidth = 1.5;
+    final drawnDim = <(int, int)>{};
+    for (final (from, to) in newRoomDirectedSet) {
+      if (directedSet.contains((from, to)) ||
+          directedSet.contains((to, from))) {
+        continue;
+      }
+      final key = from < to ? (from, to) : (to, from);
+      if (!drawnDim.add(key)) continue;
+      final a = centerOf(from);
+      final b = centerOf(to);
+      canvas.drawLine(a, b, dimEdgePaint);
+      if (!newRoomDirectedSet.contains((to, from))) {
+        final dir = (b - a);
+        final len = dir.distance;
+        if (len > 0) {
+          final unit = dir / len;
+          const head = 8.0;
+          const spread = 0.45;
+          final tip = b - unit * (sciRoomCellWidth / 2 + 2);
+          final perp = Offset(-unit.dy, unit.dx);
+          canvas.drawLine(
+            tip,
+            tip - unit * head + perp * head * spread,
+            dimEdgePaint,
+          );
+          canvas.drawLine(
+            tip,
+            tip - unit * head - perp * head * spread,
+            dimEdgePaint,
+          );
+        }
+      }
+    }
+
     for (final room in unique) {
       final rect = rects[room.scriptNumber];
       if (rect == null) continue;
       final selected = room.scriptNumber == selectedScriptNumber;
       final nodePaint = Paint()
-        ..color = selected
-            ? const Color(0xFF003344)
-            : AgiTheme.egaCardSurface;
+        ..color = selected ? const Color(0xFF003344) : AgiTheme.egaCardSurface;
       final borderPaint = Paint()
         ..color = selected ? AgiTheme.egaCyan : AgiTheme.egaBorder
         ..style = PaintingStyle.stroke
         ..strokeWidth = selected ? 2.5 : 1.5;
-      final rrect = RRect.fromRectAndRadius(
-        rect,
-        const Radius.circular(8),
-      );
+      final rrect = RRect.fromRectAndRadius(rect, const Radius.circular(8));
       canvas.drawRRect(rrect, nodePaint);
       canvas.drawRRect(rrect, borderPaint);
 
@@ -322,7 +384,9 @@ class _SciRoomBrowserScreenState extends ConsumerState<SciRoomBrowserScreen> {
       _indexVolume = vm;
       _selectedRoomIndex = 0;
       _indexDone = 0;
-      _indexTotal = vm.resourceMap.entriesForType(SciResourceType.script).length;
+      _indexTotal = vm.resourceMap
+          .entriesForType(SciResourceType.script)
+          .length;
     });
 
     buildSciCodeIndex(
@@ -493,70 +557,84 @@ class _SciRoomBrowserScreenState extends ConsumerState<SciRoomBrowserScreen> {
     final size = sciRoomMapSize(positions);
     final rects = sciRoomNodeRects(positions);
     final selected = _selectedRoom;
-    return InteractiveViewer(
-      minScale: 0.2,
-      maxScale: 3,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTapDown: (details) {
-          final p = details.localPosition;
-          for (final entry in rects.entries) {
-            if (entry.value.contains(p)) {
-              _selectRoomByScript(entry.key);
-              break;
-            }
-          }
-        },
-        child: SizedBox(
-          width: size.width,
-          height: size.height,
-          child: CustomPaint(
-            key: const ValueKey('sciRoomMap'),
-            painter: _RoomMapPainter(
-              rooms: index.rooms,
-              positions: positions,
-              selectedScriptNumber: selected?.scriptNumber,
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Expanded(
+          child: InteractiveViewer(
+            minScale: 0.2,
+            maxScale: 3,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTapDown: (details) {
+                final p = details.localPosition;
+                for (final entry in rects.entries) {
+                  if (entry.value.contains(p)) {
+                    _selectRoomByScript(entry.key);
+                    break;
+                  }
+                }
+              },
+              child: SizedBox(
+                width: size.width,
+                height: size.height,
+                child: CustomPaint(
+                  key: const ValueKey('sciRoomMap'),
+                  painter: _RoomMapPainter(
+                    rooms: index.rooms,
+                    positions: positions,
+                    selectedScriptNumber: selected?.scriptNumber,
+                  ),
+                ),
+              ),
             ),
           ),
         ),
-      ),
+        const Padding(
+          padding: EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          child: Text(
+            'bright = declared exits • dim = newRoom sends',
+            style: TextStyle(color: AgiTheme.egaMuted, fontSize: 12),
+          ),
+        ),
+      ],
     );
   }
 
   Widget _sectionTitle(String text) => Padding(
-        padding: const EdgeInsets.only(top: 16, bottom: 8),
-        child: Text(
-          text,
-          style: const TextStyle(
-            color: AgiTheme.egaAmber,
-            fontSize: 12,
-            fontWeight: FontWeight.bold,
-            letterSpacing: 1.0,
-          ),
-        ),
-      );
+    padding: const EdgeInsets.only(top: 16, bottom: 8),
+    child: Text(
+      text,
+      style: const TextStyle(
+        color: AgiTheme.egaAmber,
+        fontSize: 12,
+        fontWeight: FontWeight.bold,
+        letterSpacing: 1.0,
+      ),
+    ),
+  );
 
   Widget _infoRow(String label, String value) => Padding(
-        padding: const EdgeInsets.symmetric(vertical: 2),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            SizedBox(
-              width: 90,
-              child: Text(
-                label,
-                style: const TextStyle(color: AgiTheme.egaMuted, fontSize: 13),
-              ),
-            ),
-            Expanded(
-              child: Text(
-                value,
-                style: const TextStyle(color: AgiTheme.egaWhite, fontSize: 13),
-              ),
-            ),
-          ],
+    padding: const EdgeInsets.symmetric(vertical: 2),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          width: 90,
+          child: Text(
+            label,
+            style: const TextStyle(color: AgiTheme.egaMuted, fontSize: 13),
+          ),
         ),
-      );
+        Expanded(
+          child: Text(
+            value,
+            style: const TextStyle(color: AgiTheme.egaWhite, fontSize: 13),
+          ),
+        ),
+      ],
+    ),
+  );
 
   void _openScript(SciVolumeManager vol, int script, int offset) {
     Navigator.of(context).push(
@@ -581,14 +659,21 @@ class _SciRoomBrowserScreenState extends ConsumerState<SciRoomBrowserScreen> {
       byScript.putIfAbsent(r.scriptNumber, () => r);
     }
     final phrases = index.saidPhrasesByScript[room.scriptNumber] ?? const [];
-    final scriptObjects =
-        index.objects.where((o) => o.scriptNumber == room.scriptNumber).toList();
+    final scriptObjects = index.objects
+        .where((o) => o.scriptNumber == room.scriptNumber)
+        .toList();
 
-    final connectedFrom = <SciIndexedRoom>[];
+    final connectedFrom = <({SciIndexedRoom room, bool viaNewRoomOnly})>[];
     for (final r in _uniqueRoomsByScript(rooms)) {
-      if ([r.north, r.east, r.south, r.west]
-          .contains(room.scriptNumber)) {
-        connectedFrom.add(r);
+      final isStatic = [
+        r.north,
+        r.east,
+        r.south,
+        r.west,
+      ].contains(room.scriptNumber);
+      final isNewRoom = r.newRoomTargets.contains(room.scriptNumber);
+      if (isStatic || isNewRoom) {
+        connectedFrom.add((room: r, viaNewRoomOnly: isNewRoom && !isStatic));
       }
     }
 
@@ -667,9 +752,7 @@ class _SciRoomBrowserScreenState extends ConsumerState<SciRoomBrowserScreen> {
                           ? '$label → ${dest.name}'
                           : '$label → scr $target';
                       return InkWell(
-                        onTap: muted
-                            ? null
-                            : () => _selectRoomByScript(target),
+                        onTap: muted ? null : () => _selectRoomByScript(target),
                         child: Container(
                           padding: const EdgeInsets.symmetric(
                             horizontal: 10,
@@ -704,6 +787,52 @@ class _SciRoomBrowserScreenState extends ConsumerState<SciRoomBrowserScreen> {
               'No exits',
               style: TextStyle(color: AgiTheme.egaMuted, fontSize: 13),
             ),
+          if (room.newRoomTargets.isNotEmpty) ...[
+            _sectionTitle('LEADS TO (newRoom)'),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final target in room.newRoomTargets)
+                  Builder(
+                    builder: (context) {
+                      final dest = byScript[target];
+                      final muted = dest == null;
+                      final chipLabel = dest != null
+                          ? '→ ${dest.name}'
+                          : '→ scr $target';
+                      return InkWell(
+                        onTap: muted ? null : () => _selectRoomByScript(target),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 6,
+                          ),
+                          decoration: BoxDecoration(
+                            color: AgiTheme.egaCardSurface,
+                            borderRadius: BorderRadius.circular(16),
+                            border: Border.all(
+                              color: muted
+                                  ? AgiTheme.egaBorder
+                                  : AgiTheme.egaCyan,
+                            ),
+                          ),
+                          child: Text(
+                            chipLabel,
+                            style: TextStyle(
+                              color: muted
+                                  ? AgiTheme.egaMuted
+                                  : AgiTheme.egaCyan,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+              ],
+            ),
+          ],
           _sectionTitle('CONNECTED FROM'),
           if (connectedFrom.isEmpty)
             const Text(
@@ -711,13 +840,14 @@ class _SciRoomBrowserScreenState extends ConsumerState<SciRoomBrowserScreen> {
               style: TextStyle(color: AgiTheme.egaMuted, fontSize: 13),
             )
           else
-            for (final r in connectedFrom)
+            for (final entry in connectedFrom)
               InkWell(
-                onTap: () => _selectRoomByScript(r.scriptNumber),
+                onTap: () => _selectRoomByScript(entry.room.scriptNumber),
                 child: Padding(
                   padding: const EdgeInsets.symmetric(vertical: 3),
                   child: Text(
-                    '${r.name} (scr ${r.scriptNumber})',
+                    '${entry.room.name} (scr ${entry.room.scriptNumber})'
+                    '${entry.viaNewRoomOnly ? ' — via newRoom' : ''}',
                     style: const TextStyle(
                       color: AgiTheme.egaCyan,
                       fontSize: 13,
@@ -751,10 +881,7 @@ class _SciRoomBrowserScreenState extends ConsumerState<SciRoomBrowserScreen> {
                 padding: const EdgeInsets.symmetric(vertical: 3),
                 child: Text(
                   '${obj.name} — ${obj.className ?? '?'}',
-                  style: const TextStyle(
-                    color: AgiTheme.egaCyan,
-                    fontSize: 13,
-                  ),
+                  style: const TextStyle(color: AgiTheme.egaCyan, fontSize: 13),
                 ),
               ),
             ),
@@ -790,9 +917,8 @@ class _SciRoomBrowserScreenState extends ConsumerState<SciRoomBrowserScreen> {
                   onPressed: () {
                     Navigator.of(context).push(
                       MaterialPageRoute(
-                        builder: (_) => PicBrowserScreen(
-                          initialPicNumber: room.picture,
-                        ),
+                        builder: (_) =>
+                            PicBrowserScreen(initialPicNumber: room.picture),
                       ),
                     );
                   },

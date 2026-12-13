@@ -143,6 +143,64 @@ void main() {
       final sortedRoomScripts = [...roomScripts]..sort();
       expect(roomScripts, sortedRoomScripts);
 
+      // ---- newRoom edges ----
+      final roomScriptSet = index.rooms.map((r) => r.scriptNumber).toSet();
+      final totalNewRoomEdges = index.rooms.fold<int>(
+        0,
+        (a, r) => a + r.newRoomTargets.length,
+      );
+      final newRoomRefs = index.referencesBySelector['newRoom'] ?? const [];
+      final nonRoomNewRoomRefs = newRoomRefs
+          .where((r) => !roomScriptSet.contains(r.scriptNumber))
+          .length;
+      // ignore: avoid_print
+      print(
+        'newRoomEdgesTotal=$totalNewRoomEdges '
+        'roomsWithNewRoom=${index.rooms.where((r) => r.newRoomTargets.isNotEmpty).length} '
+        'rm1Targets=${room1.first.newRoomTargets} '
+        'newRoomRefs=${newRoomRefs.length} '
+        'newRoomRefsFromNonRoomScripts=$nonRoomNewRoomRefs '
+        'refsByScript=${newRoomRefs.map((r) => r.scriptNumber).toList()}',
+      );
+      expect(totalNewRoomEdges, greaterThan(40));
+      expect(room1.first.newRoomTargets, isNotEmpty);
+      for (final r in index.rooms) {
+        expect(r.newRoomTargets, isNot(contains(r.scriptNumber)));
+        for (final t in r.newRoomTargets) {
+          expect(roomScriptSet, contains(t));
+        }
+        final sorted = [...r.newRoomTargets]..sort();
+        expect(r.newRoomTargets, sorted);
+      }
+      // Reachability from script 1 within 3 hops over combined edges.
+      final byScript = <int, SciIndexedRoom>{};
+      for (final r in index.rooms) {
+        byScript.putIfAbsent(r.scriptNumber, () => r);
+      }
+      List<int> combinedTargets(SciIndexedRoom room) => [
+        if (room.north != null) room.north!,
+        if (room.east != null) room.east!,
+        if (room.south != null) room.south!,
+        if (room.west != null) room.west!,
+        ...room.newRoomTargets,
+      ];
+      final reached = <int>{1};
+      var frontier = <int>{1};
+      for (var hop = 0; hop < 3; hop++) {
+        final next = <int>{};
+        for (final s in frontier) {
+          final room = byScript[s];
+          if (room == null) continue;
+          for (final t in combinedTargets(room)) {
+            if (roomScriptSet.contains(t) && reached.add(t)) next.add(t);
+          }
+        }
+        frontier = next;
+      }
+      // ignore: avoid_print
+      print('reachableFrom1Within3Hops=${reached.length} $reached');
+      expect(reached.length, greaterThanOrEqualTo(10));
+
       expect(index.objects.where((o) => o.scriptNumber == 0), isNotEmpty);
       expect(index.selectorNames, contains('init'));
       final sortedSelectorNames = [...index.selectorNames]..sort();
@@ -164,6 +222,39 @@ void main() {
           );
         }
       }
+    }, timeout: const Timeout(Duration(minutes: 5)));
+  });
+
+  group('QFG2 newRoom edges', skip: referenceGameSkip('quest-for-glory-2'), () {
+    test('builds QFG2 index with static and newRoom edges', () async {
+      if (skipIfPathMissing('reference_games/quest-for-glory-2')) return;
+
+      final vol = SciVolumeManager.fromDirectory(
+        'reference_games/quest-for-glory-2',
+      );
+      addTearDown(vol.close);
+
+      final index = await buildSciCodeIndex(vol);
+
+      final roomsWithStaticExits = index.rooms
+          .where(
+            (r) => [r.north, r.east, r.south, r.west].any((e) => e != null),
+          )
+          .length;
+      final totalNewRoomEdges = index.rooms.fold<int>(
+        0,
+        (a, r) => a + r.newRoomTargets.length,
+      );
+      // ignore: avoid_print
+      print(
+        'qfg2 rooms=${index.rooms.length} staticExitRooms=$roomsWithStaticExits '
+        'newRoomEdges=$totalNewRoomEdges '
+        'roomsWithNewRoom=${index.rooms.where((r) => r.newRoomTargets.isNotEmpty).length}',
+      );
+
+      expect(index.rooms.length, greaterThan(50));
+      expect(roomsWithStaticExits, greaterThan(10));
+      expect(totalNewRoomEdges, greaterThan(40));
     }, timeout: const Timeout(Duration(minutes: 5)));
   });
 
