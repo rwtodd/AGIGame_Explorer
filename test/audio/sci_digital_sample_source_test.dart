@@ -144,6 +144,30 @@ void main() {
       expect(source.positionFrames, 0);
     });
 
+    test('forward seek from mid-stream equals continuous rendering', () {
+      // Resampled rate (8000 -> 44100) so the sinc path is exercised.
+      final pcm = [for (var i = 0; i < 200; i++) (i * 37) % 256];
+      SciDigitalSamplePcmSource make() => SciDigitalSamplePcmSource(
+            sampleOf(pcm, rate: 8000),
+            outputSampleRate: 44100,
+          );
+      final full = renderAll(make());
+      final source = make();
+      final head = Int16List(300 * 2);
+      expect(source.renderInto(head, 300), 300);
+      expect(head.toList(), full.sublist(0, 300 * 2));
+      source.seekToFrame(500);
+      expect(source.positionFrames, 500);
+      final tail = Int16List(200 * 2);
+      expect(source.renderInto(tail, 200), 200);
+      expect(tail.toList(), full.sublist(500 * 2, 700 * 2));
+      // Backward seek still resets and matches the reference.
+      source.seekToFrame(100);
+      final mid = Int16List(50 * 2);
+      expect(source.renderInto(mid, 50), 50);
+      expect(mid.toList(), full.sublist(100 * 2, 150 * 2));
+    });
+
     test('finished semantics: rendering at end returns 0', () {
       final source = SciDigitalSamplePcmSource(
         sampleOf([200], rate: 44100),

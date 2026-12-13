@@ -88,10 +88,13 @@ class SciDigitalSamplePcmSource extends PcmSource {
     _position = 0;
   }
 
+  /// Forward seeks discard-render only from the current position (no
+  /// reset), preserving exact continuous output; backward seeks reset
+  /// and render-and-discard from frame 0.
   @override
   void seekToFrame(int frame) {
     final target = frame.clamp(0, _totalFrames);
-    reset();
+    if (target < _position) reset();
     while (_position < target) {
       var chunk = target - _position;
       if (chunk > 4096) chunk = 4096;

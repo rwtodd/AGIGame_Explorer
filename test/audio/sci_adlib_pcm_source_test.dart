@@ -220,6 +220,29 @@ void main() {
       expect(block, equals(Int16List.sublistView(full, seekAt * 2, seekAt * 2 + count * 2)));
     });
 
+    test('forward seek from mid-stream equals continuous rendering', () {
+      final track = sustainedA4Track();
+      final bank = makeSineBank();
+      final full = drainSource(SciAdLibPcmSource(track, bank, outputSampleRate: 44100), 1024);
+      final src = SciAdLibPcmSource(track, bank, outputSampleRate: 44100);
+      // Render a head, then seek forward: the tail must match the
+      // continuous reference frame-for-frame (no reset on forward seek).
+      final head = Int16List(4000 * 2);
+      expect(src.renderInto(head, 4000), equals(4000));
+      expect(head, equals(Int16List.sublistView(full, 0, 4000 * 2)));
+      src.seekToFrame(10000);
+      expect(src.positionFrames, equals(10000));
+      final tail = Int16List(500 * 2);
+      expect(src.renderInto(tail, 500), equals(500));
+      expect(tail, equals(Int16List.sublistView(full, 10000 * 2, 10000 * 2 + 500 * 2)));
+      // Backward seek still resets and matches the reference.
+      src.seekToFrame(5000);
+      expect(src.positionFrames, equals(5000));
+      final mid = Int16List(500 * 2);
+      expect(src.renderInto(mid, 500), equals(500));
+      expect(mid, equals(Int16List.sublistView(full, 5000 * 2, 5000 * 2 + 500 * 2)));
+    });
+
     test('seek beyond end clamps', () {
       final track = sustainedA4Track();
       final bank = makeSineBank();

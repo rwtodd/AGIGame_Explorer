@@ -32,8 +32,9 @@
 // state persists across seeks/resets within a session, matching
 // hardware; part assignment + reverb are re-sent per [reset] via
 // [SciMt32Driver.initTrack], which restores stream-ordered state
-// without touching timbres. [seekToFrame] is the reset+discard
-// pattern.
+// without touching timbres. [seekToFrame] discard-renders from the
+// current position for forward seeks and resets only for backward
+// seeks.
 //
 // Native rate comes from [Mt32EmuSynth.nativeSampleRate] (32000 with
 // the M2 session pins: DIGITAL_ONLY, native render). The rate is
@@ -221,10 +222,13 @@ class SciMt32PcmSource extends PcmSource {
     _everOpened = true;
   }
 
+  /// Forward seeks discard-render only from the current position (no
+  /// reset), preserving exact continuous output; backward seeks reset
+  /// and render-and-discard from frame 0.
   @override
   void seekToFrame(int frame) {
     final target = frame.clamp(0, _totalFrames);
-    reset();
+    if (target < _position) reset();
     while (_position < target) {
       var chunk = target - _position;
       if (chunk > 4096) chunk = 4096;

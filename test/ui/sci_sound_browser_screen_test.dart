@@ -76,6 +76,22 @@ Directory makeVolumeDirForSounds(List<Uint8List> sounds) {
 Directory makeVolumeDir(Uint8List soundBytes) =>
     makeVolumeDirForSounds([soundBytes]);
 
+/// Minimal synthetic AdLib bank (48 sine records, 1344 bytes) as a
+/// loose `patch.003` file: 2-byte patch header (extra-header length
+/// 0) followed by the bank. Mirrors makeSineBank in
+/// test/audio/sci_adlib_pcm_source_test.dart.
+Uint8List syntheticPatch003() {
+  final record = Uint8List.fromList([
+    0, 1, 0, 15, 0, 1, 8, 8, 63, 0, 0, 0, 0, 0, //
+    1, 0, 15, 0, 1, 8, 8, 0, 0, 0, 0, 0, 0, 0,
+  ]);
+  final bank = Uint8List(1344);
+  for (var i = 0; i < 48; i++) {
+    bank.setRange(28 * i, 28 * i + 28, record);
+  }
+  return Uint8List.fromList([0, 0, ...bank]);
+}
+
 const _configLabels = [
   'AdLib / Sound Blaster (OPL2 stereo — as in game)',
   'AdLib (OPL2 mono)',
@@ -364,6 +380,62 @@ void main() {
     expect(find.textContaining('Neutral Keys'), findsWidgets);
     expect(find.text('FM Preset:'), findsOneWidget);
   });
+
+  testWidgets(
+    'generic AdLib Play pre-renders, then plays the buffer',
+    (tester) async {
+      // Fixture extension: a loose patch.003 makes the default AdLib
+      // stereo config available without a real game bank.
+      final dir2 = makeVolumeDir(mt32Sound());
+      File('${dir2.path}/patch.003').writeAsBytesSync(syntheticPatch003());
+      final vol2 = SciVolumeManager.fromDirectory(dir2.path);
+      addTearDown(() {
+        try {
+          vol2.close();
+        } catch (_) {}
+        if (dir2.existsSync()) dir2.deleteSync(recursive: true);
+      });
+      final notifier = container.read(launcherProvider.notifier);
+      notifier.state = notifier.state.copyWith(sciVolumeManager: vol2);
+
+      await pumpBrowser(tester, initial: 1);
+      expect(tester.takeException(), isNull);
+
+      final playFinder = find.widgetWithText(ElevatedButton, 'Play');
+      expect(playFinder, findsOneWidget);
+      expect(tester.widget<ElevatedButton>(playFinder).onPressed, isNotNull);
+
+      await tester.ensureVisible(playFinder);
+      await tester.tap(playFinder);
+      // Bounded pumps: the pre-render yields every 4 chunks, then
+      // buffer playback starts on its own. (pumpAndSettle would spin
+      // on the streaming player's periodic timer once playing.)
+      for (var i = 0; i < 60 && !player.isPlaying; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(tester.takeException(), isNull);
+      expect(player.isPlaying, isTrue);
+      expect(find.textContaining('Rendering…'), findsNothing);
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+
+      // Stop (through the button, so the transport rebuilds), then
+      // Play again: the single-entry cache hits and playback
+      // restarts from the buffer.
+      await tester.tap(find.widgetWithText(OutlinedButton, 'Stop'));
+      await tester.pump();
+      expect(player.isPlaying, isFalse);
+      await tester.ensureVisible(find.widgetWithText(ElevatedButton, 'Play'));
+      await tester.tap(find.widgetWithText(ElevatedButton, 'Play'));
+      for (var i = 0; i < 60 && !player.isPlaying; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(player.isPlaying, isTrue);
+      expect(find.textContaining('Rendering…'), findsNothing);
+
+      player.stop();
+      await tester.pump();
+    },
+  );
 
   testWidgets('channel chip renders with count and toggles muted', (
     tester,

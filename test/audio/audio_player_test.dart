@@ -2,6 +2,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_agigame/audio/agi_sound_player.dart';
 import 'package:flutter_agigame/audio/audio_output_sink.dart';
+import 'package:flutter_agigame/audio/pcm_buffer_source.dart';
 import 'package:flutter_agigame/audio/pcm_synthesizer.dart';
 import 'package:flutter_agigame/domain/sound.dart';
 
@@ -137,6 +138,28 @@ void main() {
       expect(player.isLooping, false);
       player.setLooping(true);
       expect(player.isLooping, true);
+    });
+
+    test('muted generic-source looping restarts silently', () async {
+      // The generic loop branch in _onPositionTick must preserve the
+      // muted state: looping a muted generic source restarts the
+      // timer path without ever playing the sink.
+      final source = PcmBufferSource(
+        Int16List(44100 * 2),
+        sampleRate: 44100,
+        channels: 2,
+      );
+      player.setLooping(true);
+      await player.playPcmSource(source, totalTicks: 6, muted: true);
+      expect(player.isPlaying, isTrue);
+
+      // 6 ticks (0.1 s) + tail passes well within this wait, so the
+      // loop restart must have fired at least once.
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+
+      expect(player.isPlaying, isTrue);
+      expect(mockSink.status, isNot(AudioPlaybackStatus.playing));
+      expect(mockSink.queuedBuffers, isEmpty);
     });
 
     test('play after dispose is a no-op', () async {

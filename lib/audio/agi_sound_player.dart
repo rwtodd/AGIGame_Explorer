@@ -439,7 +439,7 @@ class AgiSoundPlayer {
           _activeGenericSource!,
           totalTicks: _totalTicks,
           startTick: 0,
-          muted: true,
+          muted: _mutedActive,
         );
       } else {
         stop();

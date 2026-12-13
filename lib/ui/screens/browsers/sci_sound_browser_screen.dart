@@ -20,6 +20,8 @@ import 'package:flutter_agigame/audio/opl/sci_adlib_driver.dart';
 import 'package:flutter_agigame/audio/opl/sci_adlib_patch.dart';
 import 'package:flutter_agigame/audio/opl/sci_adlib_pcm_source.dart';
 import 'package:flutter_agigame/audio/opl/sci_adlib_renderer.dart';
+import 'package:flutter_agigame/audio/pcm_buffer_source.dart';
+import 'package:flutter_agigame/audio/pcm_source.dart';
 import 'package:flutter_agigame/audio/pcm_synthesizer.dart';
 import 'package:flutter_agigame/audio/sci_digital_sample_source.dart';
 import 'package:flutter_agigame/audio/sci_midi_file_builder.dart';
@@ -115,6 +117,33 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
   final ScrollController _scrollController = ScrollController();
   final FocusNode _focusNode = FocusNode();
 
+  // Single-entry pre-render cache for generic configs (AdLib /
+  // digital / MT-32): the live source is pulled fully into memory
+  // off the playback path (in yielded chunks), then played from a
+  // PcmBufferSource so scrubbing is O(1) instead of re-rendering
+  // the whole prefix on every seek.
+  ({String key, Int16List samples, int sampleRate, int channels})?
+      _bufferCache;
+  final ValueNotifier<double?> _renderProgress = ValueNotifier(null);
+  int _renderGeneration = 0;
+
+  bool get _isRendering => _renderProgress.value != null;
+
+  String get _mutedSignature {
+    if (!_muteApplicable) return '';
+    return (_mutedChannels.toList()..sort()).join(',');
+  }
+
+  String get _bufferKey =>
+      '$_selectedSoundNumber|${_selectedConfig.name}|$_mutedSignature';
+
+  /// Cancels any in-flight pre-render: the loop observes the
+  /// generation bump at its next chunk and disposes its temp source.
+  void _cancelRender() {
+    _renderGeneration++;
+    _renderProgress.value = null;
+  }
+
   // Per-screen cached globals (bank / MT-32 patch / ROMs), loaded once.
   bool _globalsLoaded = false;
   SciAdlibLoadResult? _adLibResult;
@@ -179,6 +208,8 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
 
   @override
   void dispose() {
+    _cancelRender();
+    _renderProgress.dispose();
     _positionSubscription.cancel();
     _positionNotifier.dispose();
     _scrollController.dispose();
@@ -601,6 +632,7 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
   // ---- selection / transport ----
 
   void _selectSound(SciVolumeManager vol, int number) {
+    _cancelRender();
     _player.stop();
     _pendingStartTick = 0;
     _positionNotifier.value = SoundPlaybackPosition.zero;
@@ -613,6 +645,7 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
   }
 
   void _selectConfig(SciSoundConfig config) {
+    _cancelRender();
     _player.stop();
     _pendingStartTick = 0;
     _positionNotifier.value = SoundPlaybackPosition.zero;
@@ -622,6 +655,7 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
   }
 
   void _stopPlayback() {
+    _cancelRender();
     _player.stop();
     _pendingStartTick = 0;
     _positionNotifier.value = SoundPlaybackPosition.zero;
@@ -630,6 +664,7 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
 
   void _toggleMute(int channel) {
     if (!_muteApplicable) return;
+    _cancelRender();
     _player.stop();
     _pendingStartTick = 0;
     _positionNotifier.value = SoundPlaybackPosition.zero;
@@ -643,6 +678,10 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
   }
 
   Future<void> _togglePlayPause() async {
+    // During a pre-render the Play button is disabled; keyboard space
+    // lands here too. Stop cancels the render; scrubbing only moves
+    // _pendingStartTick (handled in _seekScrub's stopped branch).
+    if (_isRendering) return;
     if (_player.isPlaying) {
       _player.pause();
       setState(() {});
@@ -657,59 +696,188 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
     if (vol == null) return;
     final parsed = _parsedFor(vol, _selectedSoundNumber, _selectedConfig);
     if (parsed == null) return;
-    try {
-      switch (_selectedConfig) {
-        case SciSoundConfig.adLibStereo:
-        case SciSoundConfig.adLibMono:
-          if (parsed.track == null) return;
-          final track = _effectiveTrack(parsed.track!);
-          final bank = _adLibBank;
-          if (bank == null) return;
-          // Mirror the kernel: explicit profile from the volume,
-          // stereo dual-OPL2 for the as-in-game rendition.
-          await _player.playPcmSource(
-            SciAdLibPcmSource(
-              track,
-              bank,
-              profile: _adLibProfile(vol),
-              stereoDualOpl2: _selectedConfig == SciSoundConfig.adLibStereo,
-            ),
-            totalTicks: track.totalTicks,
-            startTick: _pendingStartTick,
-          );
-        case SciSoundConfig.digitalSample:
-          final sample = parsed.track?.sample;
-          if (sample == null || !sample.isPlayable) return;
-          await _player.playPcmSource(
-            SciDigitalSamplePcmSource(sample),
-            totalTicks: sample.durationTicks,
-            startTick: _pendingStartTick,
-          );
-        case SciSoundConfig.mt32Dart:
-        case SciSoundConfig.mt32Ffi:
-          if (parsed.track == null) return;
-          final track = _effectiveTrack(parsed.track!);
-          final backend = _backendFor(_selectedConfig);
-          if (!_ensureMt32Session(backend)) {
-            if (mounted) setState(() {});
-            return;
-          }
-          final slot = _slotFor(backend);
-          await _player.playPcmSource(
-            SciMt32PcmSource(track, driver: slot.driver!, synth: slot.session!),
-            totalTicks: track.totalTicks,
-            startTick: _pendingStartTick,
-          );
-        case SciSoundConfig.legacyTandy:
-        case SciSoundConfig.legacyPcSpeaker:
-        case SciSoundConfig.legacyEnhanced:
-        case SciSoundConfig.legacyFm:
-          await _player.play(
-            parsed.sound,
-            config: _legacyConfig(_selectedConfig),
-            startTick: _pendingStartTick,
-          );
+    if (_isLegacy) {
+      // Legacy configs keep the live AGI path unchanged.
+      try {
+        await _player.play(
+          parsed.sound,
+          config: _legacyConfig(_selectedConfig),
+          startTick: _pendingStartTick,
+        );
+      } catch (e) {
+        _showError('Play failed: $e');
       }
+      _pendingStartTick = 0;
+      if (mounted) setState(() {});
+      return;
+    }
+    await _playGenericBuffered(vol, parsed);
+  }
+
+  /// Generic-config playback (AdLib / digital / MT-32) always goes
+  /// through the pre-render buffer: the live source is pulled fully
+  /// into memory first so later scrubbing never re-renders a prefix
+  /// on the UI thread. A cache hit plays the buffer immediately.
+  Future<void> _playGenericBuffered(
+    SciVolumeManager vol,
+    SciParsedSound parsed,
+  ) async {
+    SciMidiTrack? track;
+    SciMidiSample? sample;
+    final int totalTicks;
+    switch (_selectedConfig) {
+      case SciSoundConfig.adLibStereo:
+      case SciSoundConfig.adLibMono:
+        if (parsed.track == null) return;
+        if (_adLibBank == null) return;
+        track = _effectiveTrack(parsed.track!);
+        totalTicks = track.totalTicks;
+      case SciSoundConfig.digitalSample:
+        sample = parsed.track?.sample;
+        if (sample == null || !sample.isPlayable) return;
+        totalTicks = sample.durationTicks;
+      case SciSoundConfig.mt32Dart:
+      case SciSoundConfig.mt32Ffi:
+        if (parsed.track == null) return;
+        track = _effectiveTrack(parsed.track!);
+        totalTicks = track.totalTicks;
+      case SciSoundConfig.legacyTandy:
+      case SciSoundConfig.legacyPcSpeaker:
+      case SciSoundConfig.legacyEnhanced:
+      case SciSoundConfig.legacyFm:
+        return; // handled by the caller
+    }
+
+    final key = _bufferKey;
+    final cache = _bufferCache;
+    if (cache != null && cache.key == key) {
+      try {
+        await _playBuffer(cache.samples, cache.sampleRate, cache.channels,
+            totalTicks);
+      } catch (e) {
+        _showError('Play failed: $e');
+      }
+      _pendingStartTick = 0;
+      if (mounted) setState(() {});
+      return;
+    }
+
+    // Construct the SAME live source the previous live path built.
+    final PcmSource source;
+    switch (_selectedConfig) {
+      case SciSoundConfig.adLibStereo:
+      case SciSoundConfig.adLibMono:
+        // Mirror the kernel: explicit profile from the volume,
+        // stereo dual-OPL2 for the as-in-game rendition.
+        source = SciAdLibPcmSource(
+          track!,
+          _adLibBank!,
+          profile: _adLibProfile(vol),
+          stereoDualOpl2: _selectedConfig == SciSoundConfig.adLibStereo,
+        );
+      case SciSoundConfig.digitalSample:
+        source = SciDigitalSamplePcmSource(sample!);
+      case SciSoundConfig.mt32Dart:
+      case SciSoundConfig.mt32Ffi:
+        // Nothing is playing in the Play-press flow, so pulling a
+        // dedicated source on the shared session is safe. A cache
+        // hit never reaches here and never touches the session.
+        final backend = _backendFor(_selectedConfig);
+        if (!_ensureMt32Session(backend)) {
+          if (mounted) setState(() {});
+          return;
+        }
+        final slot = _slotFor(backend);
+        source = SciMt32PcmSource(
+          track!,
+          driver: slot.driver!,
+          synth: slot.session!,
+        );
+      case SciSoundConfig.legacyTandy:
+      case SciSoundConfig.legacyPcSpeaker:
+      case SciSoundConfig.legacyEnhanced:
+      case SciSoundConfig.legacyFm:
+        return; // unreachable: legacy returned earlier
+    }
+    await _renderThenPlay(source, key, totalTicks);
+  }
+
+  Future<void> _playBuffer(
+    Int16List samples,
+    int sampleRate,
+    int channels,
+    int totalTicks,
+  ) => _player.playPcmSource(
+        PcmBufferSource(samples, sampleRate: sampleRate, channels: channels),
+        totalTicks: totalTicks,
+        startTick: _pendingStartTick,
+      );
+
+  /// Pulls [source] fully into [_bufferCache], yielding to the UI
+  /// thread at least every 4 chunks of 8192 frames, then starts
+  /// buffer playback from [_pendingStartTick]. A generation bump
+  /// (sound/config/mute change, Stop, dispose) cancels the render;
+  /// the temp source is disposed on cancel, error, and completion.
+  Future<void> _renderThenPlay(
+    PcmSource source,
+    String key,
+    int totalTicks,
+  ) async {
+    const chunkFrames = 8192;
+    final generation = ++_renderGeneration;
+    final totalFrames = source.totalFrames ?? 0;
+    final channels = source.channels;
+    final samples = Int16List(totalFrames * channels);
+    final scratch = Int16List(chunkFrames * channels);
+    var rendered = 0;
+    var chunksSinceYield = 0;
+    _renderProgress.value = 0.0;
+    if (mounted) setState(() {});
+    try {
+      while (rendered < totalFrames) {
+        if (generation != _renderGeneration) {
+          source.dispose();
+          return;
+        }
+        final want = min(chunkFrames, totalFrames - rendered);
+        final n = source.renderInto(scratch, want);
+        if (n <= 0) break;
+        samples.setRange(
+          rendered * channels,
+          (rendered + n) * channels,
+          scratch,
+        );
+        rendered += n;
+        chunksSinceYield++;
+        if (chunksSinceYield >= 4) {
+          chunksSinceYield = 0;
+          _renderProgress.value =
+              totalFrames == 0 ? 1.0 : rendered / totalFrames;
+          await Future<void>.delayed(Duration.zero);
+        }
+      }
+    } catch (e) {
+      source.dispose();
+      if (generation == _renderGeneration) {
+        _renderProgress.value = null;
+        _showError('Play failed: $e');
+        if (mounted) setState(() {});
+      }
+      return;
+    }
+    // For MT-32 this dispose sends all-notes-off on the driver:
+    // harmless here because nothing is playing yet.
+    source.dispose();
+    if (generation != _renderGeneration) return;
+    _bufferCache = (
+      key: key,
+      samples: samples,
+      sampleRate: source.sampleRate,
+      channels: channels,
+    );
+    _renderProgress.value = null;
+    try {
+      await _playBuffer(samples, source.sampleRate, channels, totalTicks);
     } catch (e) {
       _showError('Play failed: $e');
     }
@@ -719,6 +887,12 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
 
   // ---- exports ----
 
+  /// Exports deliberately stay on the offline renderers below rather
+  /// than the single-entry playback buffer cache: the cache is keyed
+  /// to the current sound/config/mute selection for scrubbing, while
+  /// an export must render exactly the muted-filtered track it names
+  /// regardless of cache state.
+  ///
   /// Pulls a digital-sample source offline into a WAV at the
   /// source's own rate and channel count (stereo).
   Uint8List _renderDigitalWav(SciMidiSample sample) {
@@ -1166,36 +1340,65 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
             ),
           ),
         ),
-        Row(
-          children: [
-            Expanded(
-              child: ElevatedButton.icon(
-                onPressed: track != null && available ? _togglePlayPause : null,
-                icon: Icon(_player.isPlaying ? Icons.pause : Icons.play_arrow),
-                label: Text(_player.isPlaying ? 'Pause' : 'Play'),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: OutlinedButton.icon(
-                onPressed: _stopPlayback,
-                icon: const Icon(Icons.stop),
-                label: const Text('Stop'),
-              ),
-            ),
-            const SizedBox(width: 8),
-            IconButton(
-              icon: Icon(
-                _isLooping ? Icons.repeat_one : Icons.repeat,
-                color: _isLooping ? AgiTheme.egaAmber : AgiTheme.egaMuted,
-              ),
-              tooltip: _isLooping ? 'Looping Enabled' : 'Looping Disabled',
-              onPressed: () => setState(() {
-                _isLooping = !_isLooping;
-                _player.setLooping(_isLooping);
-              }),
-            ),
-          ],
+        ValueListenableBuilder<double?>(
+          valueListenable: _renderProgress,
+          builder: (context, progress, _) {
+            final rendering = progress != null;
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: ElevatedButton.icon(
+                        onPressed: track != null && available && !rendering
+                            ? _togglePlayPause
+                            : null,
+                        icon: Icon(
+                          rendering
+                              ? Icons.hourglass_empty
+                              : (_player.isPlaying
+                                  ? Icons.pause
+                                  : Icons.play_arrow),
+                        ),
+                        label: Text(
+                          rendering
+                              ? 'Rendering… ${(progress * 100).round()}%'
+                              : (_player.isPlaying ? 'Pause' : 'Play'),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        // Stop also cancels an in-flight pre-render.
+                        onPressed: _stopPlayback,
+                        icon: const Icon(Icons.stop),
+                        label: const Text('Stop'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    IconButton(
+                      icon: Icon(
+                        _isLooping ? Icons.repeat_one : Icons.repeat,
+                        color: _isLooping ? AgiTheme.egaAmber : AgiTheme.egaMuted,
+                      ),
+                      tooltip:
+                          _isLooping ? 'Looping Enabled' : 'Looping Disabled',
+                      onPressed: () => setState(() {
+                        _isLooping = !_isLooping;
+                        _player.setLooping(_isLooping);
+                      }),
+                    ),
+                  ],
+                ),
+                if (rendering) ...[
+                  const SizedBox(height: 8),
+                  LinearProgressIndicator(value: progress),
+                ],
+              ],
+            );
+          },
         ),
         const SizedBox(height: 8),
         Row(
@@ -1464,6 +1667,7 @@ class _SciSoundBrowserScreenState extends ConsumerState<SciSoundBrowserScreen> {
               label: const Text('All', style: TextStyle(fontSize: 11)),
               onPressed: canMute
                   ? () {
+                      _cancelRender();
                       _player.stop();
                       _pendingStartTick = 0;
                       _positionNotifier.value = SoundPlaybackPosition.zero;

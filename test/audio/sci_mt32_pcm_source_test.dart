@@ -20,6 +20,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_agigame/audio/midi/mt32_roms.dart';
+import 'package:flutter_agigame/audio/midi/mt32_synth_session.dart';
 import 'package:flutter_agigame/audio/midi/mt32emu_ffi.dart';
 import 'package:flutter_agigame/audio/midi/sci_mt32_driver.dart';
 import 'package:flutter_agigame/audio/midi/sci_mt32_pcm_source.dart';
@@ -284,6 +285,42 @@ void _expectEquivalent(Int16List a, Int16List b, {int maxDiff = 64}) {
   expect((ra - rb).abs(), lessThan(0.05 * (ra == 0 ? 1 : ra)));
 }
 
+/// Position-dependent fake synth for seek tests: every rendered
+/// frame's value derives from a running counter, so forward-seek
+/// equality is meaningful without ROMs. Native rate == the source's
+/// default output rate (44100), keeping the resampler out.
+final class CounterSynth implements Mt32SynthSession {
+  int _frame = 0;
+
+  @override
+  int get nativeSampleRate => 44100;
+
+  @override
+  int get droppedMessageCount => 0;
+
+  @override
+  void sendShortMessage(int status, int data1, int data2) {}
+
+  @override
+  void sendSysEx(Uint8List bytes) {}
+
+  @override
+  void sendSysExNow(Uint8List bytes) {}
+
+  @override
+  void renderInt16(Int16List out, int frames) {
+    for (var i = 0; i < frames; i++) {
+      final v = ((_frame * 7919) % 40001) - 20000;
+      out[i * 2] = v;
+      out[i * 2 + 1] = -v;
+      _frame++;
+    }
+  }
+
+  @override
+  void dispose() {}
+}
+
 /// Renders [frames] frames from [source] in blocks of [block].
 Int16List _render(SciMt32PcmSource source, int frames, int block) {
   final out = Int16List(frames * 2);
@@ -470,6 +507,46 @@ void main() {
         () => Mt32EmuLibrary.load(libraryPath: '/nonexistent/libmt32emu.dylib'),
         throwsA(isA<Mt32EmuUnavailableException>()),
       );
+    });
+  });
+
+  group('SciMt32PcmSource forward seek (fake synth, no ROMs)', () {
+    SciMt32PcmSource fakeSource(CounterSynth synth) {
+      final driver = SciMt32Driver(patch: makePatch(), sink: synth)..open();
+      return SciMt32PcmSource(makeTrack(), driver: driver, synth: synth);
+    }
+
+    test('forward seek from mid-stream equals continuous rendering', () {
+      final reference = fakeSource(CounterSynth());
+      final full = _render(reference, reference.totalFrames!, 8192);
+
+      final seeked = fakeSource(CounterSynth());
+      final head = Int16List(5000 * 2);
+      expect(seeked.renderInto(head, 5000), 5000);
+      expect(head, equals(Int16List.sublistView(full, 0, 5000 * 2)));
+
+      seeked.seekToFrame(20000);
+      expect(seeked.positionFrames, 20000);
+      final tail = Int16List(3000 * 2);
+      expect(seeked.renderInto(tail, 3000), 3000);
+      expect(
+        tail,
+        equals(Int16List.sublistView(full, 20000 * 2, 23000 * 2)),
+      );
+    });
+
+    test('backward seek resets position and re-renders', () {
+      // Sample equality on the backward path cannot be asserted with
+      // this fake: its counter is synth state (like real Munt voice
+      // bleed), so a reset stream continues from the current counter
+      // value rather than frame 0's. Position semantics only here;
+      // the real-synth reset tests cover sample behavior.
+      final seeked = fakeSource(CounterSynth());
+      seeked.renderInto(Int16List(20000 * 2), 20000);
+      seeked.seekToFrame(5000);
+      expect(seeked.positionFrames, 5000);
+      expect(seeked.renderInto(Int16List(1000 * 2), 1000), 1000);
+      expect(seeked.positionFrames, 6000);
     });
   });
 
