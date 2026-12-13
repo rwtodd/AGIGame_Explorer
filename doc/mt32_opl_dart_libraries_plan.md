@@ -245,6 +245,17 @@ analog mode vs FFI munt configured identically, tolerances set
 from the Phase 2 noise floor), throughput re-measured at each new
 rate, existing integer/digital-only gates unchanged.
 
+Feasibility measurements (2026-12-08, `tool/bench_render.dart`,
+20 s of sustained heavy polyphony, 31 partials active at end,
+CM-32L): current integer path renders at **22.5× realtime under
+JIT and 15.1× under AOT** (`dart compile exe`). OVERSAMPLED 96 kHz
+needs ~3× the samples, projecting ≈5× realtime AOT before the
+accurate-LPF cost — above the 4× target, so the gate passes.
+Float rendering needs no extra headroom beyond the same order of
+magnitude (Dart `double` is hardware binary64; the cost risks are
+allocation and sample volume, not the arithmetic type). Verdict:
+**feasible; implement all four items.**
+
 **Phase 5 — Integrate into flutter_agigame; deprecate FFI.**
 Kernel MT-32 session gains a backend choice (Dart synth default,
 FFI selectable for A/B during soak); retarget SCI/MT-32 tests;
