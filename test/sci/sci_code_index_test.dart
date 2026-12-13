@@ -76,6 +76,73 @@ void main() {
       expect(index.implementationsBySelector['doit'], isNotEmpty);
       expect(index.referencesBySelector['init'], isNotEmpty);
 
+      // ---- Rooms / said phrases ----
+      // ignore: avoid_print
+      print(
+        'rooms=${index.rooms.length} '
+        'roomClasses=${index.rooms.map((r) => r.className).toSet().join(',')} '
+        'firstRooms=${index.rooms.take(8).map((r) => '${r.name}(scr${r.scriptNumber},off${r.objectOffset},cls=${r.className},pic=${r.picture},style=${r.style},hor=${r.horizon},N=${r.north},E=${r.east},S=${r.south},W=${r.west})').join(', ')} '
+        'withExits=${index.rooms.where((r) => [r.north, r.east, r.south, r.west].any((e) => e != null)).length} '
+        'saidScripts=${index.saidPhrasesByScript.length} '
+        'saidTotal=${index.saidPhrasesByScript.values.fold<int>(0, (a, l) => a + l.length)}',
+      );
+
+      expect(index.rooms.length, greaterThan(10));
+      final room1 = index.rooms.where((r) => r.scriptNumber == 1).toList();
+      expect(room1, isNotEmpty, reason: 'a room with scriptNumber 1 exists');
+      expect(room1.first.picture, 1);
+
+      final roomsWithExits = index.rooms.where(
+        (r) => [r.north, r.east, r.south, r.west].any((e) => e != null),
+      );
+      // PQ2 deviation (investigated, not assumed): every Rm instance
+      // carries north/east/south/west properties, but all are 0 in the
+      // compiled objects (rm1 verified directly: picture/style are
+      // set statically, exits are not; rm1::init assigns no exits).
+      // PQ2 rooms transition manually in doit/changeState via
+      // `gGame:newRoom(...)` guarded by edge/coordinate checks, so
+      // the static-property derivation legitimately yields no exits
+      // for this game. Games that set exits as instance properties
+      // (SCI1-style) will populate these fields instead.
+      expect(
+        roomsWithExits.length,
+        0,
+        reason: 'PQ2 leaves Rm exit properties 0 (manual newRoom transitions)',
+      );
+
+      var hasReciprocal = false;
+      for (final a in index.rooms) {
+        for (final b in index.rooms) {
+          if (a.scriptNumber == b.scriptNumber) continue;
+          if (a.east == b.scriptNumber && b.west == a.scriptNumber) {
+            hasReciprocal = true;
+          }
+          if (a.south == b.scriptNumber && b.north == a.scriptNumber) {
+            hasReciprocal = true;
+          }
+        }
+      }
+      // No static exits in PQ2 (see above), so no reciprocal pair can
+      // exist yet; kept as the derivation's correctness check.
+      expect(
+        hasReciprocal,
+        roomsWithExits.isEmpty ? isFalse : isTrue,
+        reason: 'reciprocal pair iff any static exits exist',
+      );
+
+      final totalPhrases = index.saidPhrasesByScript.values.fold<int>(
+        0,
+        (a, l) => a + l.length,
+      );
+      expect(totalPhrases, greaterThan(0));
+      for (final entry in index.saidPhrasesByScript.entries) {
+        expect(entry.value, isNotEmpty);
+      }
+      // Rooms sorted by script number.
+      final roomScripts = index.rooms.map((r) => r.scriptNumber).toList();
+      final sortedRoomScripts = [...roomScripts]..sort();
+      expect(roomScripts, sortedRoomScripts);
+
       expect(index.objects.where((o) => o.scriptNumber == 0), isNotEmpty);
       expect(index.selectorNames, contains('init'));
       final sortedSelectorNames = [...index.selectorNames]..sort();

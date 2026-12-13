@@ -10,6 +10,8 @@ import 'package:flutter_agigame/sci/engine/sci_selectors.dart';
 import 'package:flutter_agigame/sci/engine/sci_types.dart';
 import 'package:flutter_agigame/sci/loader/resource_type.dart';
 import 'package:flutter_agigame/sci/loader/volume.dart';
+import 'package:flutter_agigame/sci/parser/sci_said_extractor.dart';
+import 'package:flutter_agigame/sci/parser/sci_vocab.dart';
 import 'package:flutter_agigame/sci/script/sci_disassembler.dart';
 import 'package:flutter_agigame/sci/script/sci_object.dart';
 
@@ -64,6 +66,39 @@ final class SciIndexedObject {
   });
 }
 
+/// A room instance (an object whose class is `Room`/`Rm` or derives
+/// from one). Exit values are destination room *script* numbers;
+/// they are null when the selector is missing, the property is
+/// absent, or the value is 0. [picture] is likewise null for 0
+/// (picture 0 is 'none' in practice).
+final class SciIndexedRoom {
+  final String name;
+  final int scriptNumber;
+  final int objectOffset;
+  final String className;
+  final int? picture;
+  final int? style;
+  final int? horizon;
+  final int? north;
+  final int? east;
+  final int? south;
+  final int? west;
+
+  const SciIndexedRoom({
+    required this.name,
+    required this.scriptNumber,
+    required this.objectOffset,
+    required this.className,
+    this.picture,
+    this.style,
+    this.horizon,
+    this.north,
+    this.east,
+    this.south,
+    this.west,
+  });
+}
+
 /// A `pushi #selector` reference site found in disassembly.
 final class SciSelectorReference {
   final String selectorName;
@@ -93,6 +128,12 @@ final class SciCodeIndex {
   final int scriptsParsed;
   final int scriptsFailed;
 
+  /// Room instances sorted by script number (then object offset).
+  final List<SciIndexedRoom> rooms;
+
+  /// Candidate said phrases per script number; only non-empty entries.
+  final Map<int, List<String>> saidPhrasesByScript;
+
   const SciCodeIndex({
     required this.classes,
     required this.objects,
@@ -101,6 +142,8 @@ final class SciCodeIndex {
     required this.referencesBySelector,
     required this.scriptsParsed,
     required this.scriptsFailed,
+    this.rooms = const [],
+    this.saidPhrasesByScript = const {},
   });
 
   /// Sorted union of selector names that are implemented or referenced.
@@ -385,10 +428,14 @@ Future<SciCodeIndex> buildSciCodeIndex(
       >{};
   final loadedScripts = segManager.loadedScripts.values.toList()
     ..sort((a, b) => a.scriptNumber.compareTo(b.scriptNumber));
+  // (scriptNumber, offset) -> live object, for room property reads
+  // below while the segment manager is still alive.
+  final objectByKey = <(int, int), SciObject>{};
   for (final script in loadedScripts) {
     final scriptObjects = script.objects.values.toList()
       ..sort((a, b) => a.pos.offset.compareTo(b.pos.offset));
     for (final obj in scriptObjects) {
+      objectByKey[(script.scriptNumber, obj.pos.offset)] = obj;
       final name = _objectName(segManager, obj);
       objects.add(
         SciIndexedObject(
@@ -428,6 +475,98 @@ Future<SciCodeIndex> buildSciCodeIndex(
     });
   }
 
+  // ---- Rooms ----
+  // Room class names: 'Room'/'Rm' plus every class whose superclass
+  // chain (walked over the indexed classes, cycle-guarded) reaches one.
+  final superOf = <String, String?>{};
+  for (final c in classes) {
+    superOf.putIfAbsent(c.name, () => c.superClassName);
+  }
+  bool reachesRoomClass(String className) {
+    final seen = <String>{};
+    var current = className;
+    while (seen.add(current)) {
+      if (current == 'Room' || current == 'Rm') return true;
+      final next = superOf[current];
+      if (next == null) return false;
+      current = next;
+    }
+    return false;
+  }
+
+  final roomClassNames = <String>{
+    for (final c in classes)
+      if (reachesRoomClass(c.name)) c.name,
+  };
+
+  int? roomProp(SciObject obj, String selectorName, {bool zeroIsNull = false}) {
+    final selectorId = selectors.findSelector(selectorName);
+    if (selectorId == null) return null;
+    if (obj.locateVarSelector(segManager, selectorId) < 0) return null;
+    final value = obj.getProp(segManager, selectorId).toUint16();
+    // 0xFFFF is the null register getProp returns when the located
+    // index falls outside the instance's variable list.
+    if (value == 0xFFFF) return null;
+    if (zeroIsNull && value == 0) return null;
+    return value;
+  }
+
+  final rooms = <SciIndexedRoom>[];
+  for (final indexed in objects) {
+    if (indexed.isClass) continue;
+    final className = indexed.className;
+    if (className == null || !roomClassNames.contains(className)) continue;
+    final obj = objectByKey[(indexed.scriptNumber, indexed.offset)];
+    if (obj == null) continue;
+    rooms.add(
+      SciIndexedRoom(
+        name: indexed.name,
+        scriptNumber: indexed.scriptNumber,
+        objectOffset: indexed.offset,
+        className: className,
+        picture: roomProp(obj, 'picture', zeroIsNull: true),
+        style: roomProp(obj, 'style'),
+        horizon: roomProp(obj, 'horizon'),
+        north: roomProp(obj, 'north', zeroIsNull: true),
+        east: roomProp(obj, 'east', zeroIsNull: true),
+        south: roomProp(obj, 'south', zeroIsNull: true),
+        west: roomProp(obj, 'west', zeroIsNull: true),
+      ),
+    );
+  }
+  rooms.sort((a, b) {
+    final byScript = a.scriptNumber.compareTo(b.scriptNumber);
+    return byScript != 0 ? byScript : a.objectOffset.compareTo(b.objectOffset);
+  });
+
+  // ---- Said phrases (parser vocab like SciGameEngine) ----
+  final saidPhrasesByScript = <int, List<String>>{};
+  SciVocab? parserVocab;
+  try {
+    if (vol.hasResource(SciResourceType.vocab, 0)) {
+      parserVocab =
+          SciVocab()..loadVocab000(vol.getResource(SciResourceType.vocab, 0));
+    } else if (vol.hasResource(SciResourceType.vocab, 900)) {
+      final vocab =
+          SciVocab()..loadVocab900(vol.getResource(SciResourceType.vocab, 900));
+      if (!vocab.isEmpty) parserVocab = vocab;
+    }
+  } catch (_) {
+    parserVocab = null;
+  }
+  if (parserVocab != null) {
+    for (final script in loadedScripts) {
+      if (script.saidSpecs.isEmpty) continue;
+      try {
+        final phrases = extractSciCandidatePhrases(
+          script.saidSpecs.values,
+          parserVocab,
+        );
+        if (phrases.isNotEmpty) saidPhrasesByScript[script.scriptNumber] = phrases;
+      } catch (_) {}
+    }
+  }
+
   return SciCodeIndex(
     classes: classes,
     objects: objects,
@@ -436,5 +575,7 @@ Future<SciCodeIndex> buildSciCodeIndex(
     referencesBySelector: referencesBySelector,
     scriptsParsed: scriptsParsed,
     scriptsFailed: scriptsFailed,
+    rooms: rooms,
+    saidPhrasesByScript: saidPhrasesByScript,
   );
 }

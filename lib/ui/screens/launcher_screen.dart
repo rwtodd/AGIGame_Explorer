@@ -11,6 +11,7 @@ import 'package:flutter_agigame/ui/screens/browsers/font_browser_screen.dart';
 import 'package:flutter_agigame/ui/screens/browsers/logic_browser_screen.dart';
 import 'package:flutter_agigame/ui/screens/browsers/objects_browser_screen.dart';
 import 'package:flutter_agigame/ui/screens/browsers/pic_browser_screen.dart';
+import 'package:flutter_agigame/ui/screens/browsers/sci_room_browser_screen.dart';
 import 'package:flutter_agigame/ui/screens/browsers/sci_script_browser_screen.dart';
 import 'package:flutter_agigame/ui/screens/browsers/sci_patch_browser_screen.dart';
 import 'package:flutter_agigame/ui/screens/browsers/sci_sound_browser_screen.dart';
@@ -691,6 +692,19 @@ class _LauncherScreenState extends ConsumerState<LauncherScreen> {
                               Navigator.of(context).push(
                                 MaterialPageRoute(
                                   builder: (_) => const SciPatchBrowserScreen(),
+                                ),
+                              );
+                            },
+                          ),
+                          _buildMetricTile(
+                            'ROOM Explorer',
+                            'MAP',
+                            Icons.map_outlined,
+                            AgiTheme.egaCyan,
+                            onTap: () {
+                              Navigator.of(context).push(
+                                MaterialPageRoute(
+                                  builder: (_) => const SciRoomBrowserScreen(),
                                 ),
                               );
                             },
